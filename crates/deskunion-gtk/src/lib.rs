@@ -254,7 +254,7 @@ fn setup_actions(app: &adw::Application) {
                 .version(
                     option_env!("DESKUNION_APP_VERSION")
                         .or(option_env!("CARGO_PKG_VERSION"))
-                        .unwrap_or("0.3.1"),
+                        .unwrap_or("0.4.0"),
                 )
                 .developer_name("LuminusOS")
                 .website("https://github.com/luminusOS/deskunion")

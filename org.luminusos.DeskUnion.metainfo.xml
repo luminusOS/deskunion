@@ -47,6 +47,11 @@
   <launchable type="desktop-id">org.luminusos.DeskUnion.desktop</launchable>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.4.0" date="2026-12-31">
+      <description>
+        <p>Adopts GNOME HIG navigation with a header view switcher, an adaptive bottom switcher bar on narrow screens, a native Preferences dialog (Ctrl+,), and a direct Reconnect action in Connection Status. Fixes Windows-to-Linux manual and automatic reconnection by upgrading webrtc-util/dtls to 0.17 to ignore Windows WSAECONNRESET UDP errors, rewriting the client connection supervisor to cancel in-flight dials immediately, and evicting stale peer sessions when clients reconnect from a new port. Improves Windows-to-Linux shared audio stability with WASAPI render-device change and sleep/wake recovery, PipeWire playback stall detection, safer jitter buffer re-anchoring, and live audio settings updates without restarting. Restores Android network permissions, mobile libadwaita DPI scaling, and bundled symbolic icons, and ports upstream lan-mouse fixes for libei outer-edge barriers, input capture release, held key reset on reconnect, and CLI IPC flushing.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-11-17" type="development">
       <description>
         <p>Release candidate that publishes DeskUnion to the Luminus testing Flatpak channel. It has no code changes from 0.3.0.</p>
