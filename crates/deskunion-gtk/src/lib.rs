@@ -132,6 +132,16 @@ fn gtk_main() -> glib::ExitCode {
         .build();
 
     app.connect_startup(|app| {
+        #[cfg(target_os = "android")]
+        if let Some(settings) = gtk::Settings::default()
+            && settings.gtk_xft_dpi() <= 0
+        {
+            // libadwaita 1.6 converts `sp` units via `gtk-xft-dpi / PANGO_SCALE`
+            // and only falls back to 96 DPI when `gtk-xft-dpi == 0`; GTK's unset
+            // sentinel `-1` makes every `sp` measurement (AdwClamp, AdwBreakpoint,
+            // AdwPreferencesDialog) collapse to 0 px on Android.
+            settings.set_gtk_xft_dpi(96 * 1024);
+        }
         load_css();
         load_icons();
         setup_actions(app);
@@ -241,7 +251,11 @@ fn setup_actions(app: &adw::Application) {
             let dialog = adw::AboutDialog::builder()
                 .application_name("DeskUnion")
                 .application_icon("org.luminusos.DeskUnion")
-                .version(option_env!("DESKUNION_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))
+                .version(
+                    option_env!("DESKUNION_APP_VERSION")
+                        .or(option_env!("CARGO_PKG_VERSION"))
+                        .unwrap_or("0.3.1"),
+                )
                 .developer_name("LuminusOS")
                 .website("https://github.com/luminusOS/deskunion")
                 .issue_url("https://github.com/luminusOS/deskunion/issues")

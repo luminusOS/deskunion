@@ -12,6 +12,7 @@
       on platforms (notably macOS) where the Adwaita icon theme is not installed.
       Registered via IconTheme::add_resource_path("/org/luminusos/DeskUnion/icons").
     -->
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/document-edit-symbolic.svg">icons/scalable/actions/document-edit-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/edit-copy-symbolic.svg">icons/scalable/actions/edit-copy-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/edit-delete-symbolic.svg">icons/scalable/actions/edit-delete-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/emblem-ok-symbolic.svg">icons/scalable/actions/emblem-ok-symbolic.svg</file>
@@ -24,7 +25,10 @@
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/media-playback-start-symbolic.svg">icons/scalable/actions/media-playback-start-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/media-playback-stop-symbolic.svg">icons/scalable/actions/media-playback-stop-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/sidebar-show-symbolic.svg">icons/scalable/actions/sidebar-show-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/view-fullscreen-symbolic.svg">icons/scalable/actions/view-fullscreen-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/view-list-symbolic.svg">icons/scalable/actions/view-list-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/view-restore-symbolic.svg">icons/scalable/actions/view-restore-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/categories/preferences-system-symbolic.svg">icons/scalable/categories/preferences-system-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/devices/audio-speakers-symbolic.svg">icons/scalable/devices/audio-speakers-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/devices/auth-fingerprint-symbolic.svg">icons/scalable/devices/auth-fingerprint-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/devices/computer-symbolic.svg">icons/scalable/devices/computer-symbolic.svg</file>
@@ -37,6 +41,11 @@
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/dialog-warning-symbolic.svg">icons/scalable/status/dialog-warning-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/channel-secure-symbolic.svg">icons/scalable/status/channel-secure-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-cellular-signal-excellent-symbolic.svg">icons/scalable/status/network-cellular-signal-excellent-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wireless-signal-excellent-symbolic.svg">icons/scalable/status/network-wireless-signal-excellent-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wireless-signal-good-symbolic.svg">icons/scalable/status/network-wireless-signal-good-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wireless-signal-none-symbolic.svg">icons/scalable/status/network-wireless-signal-none-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wireless-signal-ok-symbolic.svg">icons/scalable/status/network-wireless-signal-ok-symbolic.svg</file>
+    <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wireless-signal-weak-symbolic.svg">icons/scalable/status/network-wireless-signal-weak-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/status/network-wired-disconnected-symbolic.svg">icons/scalable/status/network-wired-disconnected-symbolic.svg</file>
   </gresource>
 </gresources>

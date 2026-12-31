@@ -10,6 +10,9 @@
         >
 			<id>org.luminusos.DeskUnion</id>
 			<name>DeskUnion</name>
+			<requires>
+				<internet>always</internet>
+			</requires>
 			<releases>
 				<release version="0.3.1">
 					<description>
