@@ -266,6 +266,8 @@ impl DialTask {
                             .expect("channel closed");
                     }
                     ConnectionEvent::Connected { addr, fingerprint, target } => {
+                        // Release any keys held by a previous session on this address.
+                        self.emulation_proxy.remove(addr);
                         last_response.insert(addr, Instant::now());
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint, target }).expect("channel closed");
                     }
@@ -355,12 +357,9 @@ impl DialTask {
                     for addr in timed_out {
                         log::warn!("releasing keys: {addr} not responding!");
                         self.emulation_proxy.remove(addr);
-                        // tear the DTLS connection down deterministically
-                        // (sending `AudioControl::Stop` first) so our own
-                        // audio sender/capture doesn't linger as an orphan;
-                        // the reconnect loop redials the server
+                        // Closing the active session lets the supervisor emit
+                        // `ConnectionEvent::Disconnected` and immediately redial.
                         self.conn.close(addr).await;
-                        self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                     }
                 }
             }

@@ -125,16 +125,60 @@ struct CaptureSessionEvents<'a> {
     clipboard: &'a mut ClipboardCapture,
 }
 
-/// returns (start pos, end pos), inclusive
-fn pos_to_barrier(r: &Region, pos: Position) -> (i32, i32, i32, i32) {
-    let (x, y) = (r.x_offset(), r.y_offset());
-    let (w, h) = (r.width() as i32, r.height() as i32);
-    match pos {
-        Position::Left => (x, y, x, y + h - 1),
-        Position::Right => (x + w, y, x + w, y + h - 1),
-        Position::Top => (x, y, x + w - 1, y),
-        Position::Bottom => (x, y + h, x + w - 1, y + h),
+/// A zone as (x, y, width, height)
+type Rect = (i32, i32, i32, i32);
+
+fn zone_rect(r: &Region) -> Rect {
+    (
+        r.x_offset(),
+        r.y_offset(),
+        r.width() as i32,
+        r.height() as i32,
+    )
+}
+
+/// Returns inclusive (x1, y1, x2, y2) barrier lines for the parts of `zone`'s
+/// edge at `pos` that lie on the outside of the zone set.
+///
+/// Portals reject a barrier if any segment touches another zone, so each edge
+/// is clipped against adjacent zones behind it.
+fn outer_edge_barriers(zone: Rect, others: &[Rect], pos: Position) -> Vec<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = zone;
+    let (vertical, line, behind, start, end) = match pos {
+        Position::Left => (true, x, x - 1, y, y + h),
+        Position::Right => (true, x + w, x + w, y, y + h),
+        Position::Top => (false, y, y - 1, x, x + w),
+        Position::Bottom => (false, y + h, y + h, x, x + w),
+    };
+
+    let mut segments = vec![(start, end)];
+    for &(ox, oy, ow, oh) in others {
+        let (across, along) = if vertical {
+            ((ox, ox + ow), (oy, oy + oh))
+        } else {
+            ((oy, oy + oh), (ox, ox + ow))
+        };
+        if behind < across.0 || behind >= across.1 {
+            continue;
+        }
+        segments = segments
+            .into_iter()
+            .flat_map(|(s, e)| [(s, e.min(along.0)), (s.max(along.1), e)])
+            .filter(|(s, e)| s < e)
+            .collect();
     }
+
+    segments
+        .into_iter()
+        .filter(|(s, e)| e - s > 1)
+        .map(|(s, e)| {
+            if vertical {
+                (line, s, line, e - 1)
+            } else {
+                (s, line, e - 1, line)
+            }
+        })
+        .collect()
 }
 
 /// Ashpd does not expose fields
@@ -167,21 +211,28 @@ fn select_barriers(
     let mut pos_for_barrier = HashMap::new();
     let mut barriers: Vec<ICBarrier> = vec![];
 
+    let rects: Vec<Rect> = zones.regions().iter().map(zone_rect).collect();
     for pos in clients {
-        let mut client_barriers = zones
-            .regions()
-            .iter()
-            .map(|r| {
+        let len = barriers.len();
+        for (i, &zone) in rects.iter().enumerate() {
+            let others: Vec<Rect> = rects
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &r)| r)
+                .collect();
+            for position in outer_edge_barriers(zone, &others, *pos) {
                 let id = *next_barrier_id;
                 *next_barrier_id = next_barrier_id
                     .checked_add(1)
                     .expect("barrier id out of range");
-                let position = pos_to_barrier(r, *pos);
                 pos_for_barrier.insert(id, *pos);
-                ICBarrier::new(id, position)
-            })
-            .collect();
-        barriers.append(&mut client_barriers);
+                barriers.push(ICBarrier::new(id, position));
+            }
+        }
+        if barriers.len() == len {
+            log::warn!("no outer screen edge for client at {pos:?}, it cannot be entered");
+        }
     }
     (barriers, pos_for_barrier)
 }
@@ -213,6 +264,12 @@ async fn update_barriers(
         .await?;
     let response = response.response()?;
     log::debug!("{response:?}");
+    if !response.failed_barriers().is_empty() {
+        log::warn!(
+            "the compositor rejected barriers {:?}",
+            response.failed_barriers()
+        );
+    }
     Ok((barriers, id_map))
 }
 
@@ -1345,5 +1402,38 @@ mod portal_pipe_tests {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         assert_eq!(read_text_from_fd(fd, &cancellation).await, None);
+    }
+
+    #[test]
+    fn outer_edge_barriers_clip_shared_edges() {
+        use super::{Position, Rect, outer_edge_barriers};
+        let single: Rect = (0, 0, 1920, 1080);
+        assert_eq!(
+            outer_edge_barriers(single, &[], Position::Left),
+            vec![(0, 0, 0, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(single, &[], Position::Right),
+            vec![(1920, 0, 1920, 1079)]
+        );
+
+        let left = (0, 0, 1920, 1080);
+        let right = (1920, 0, 1920, 1080);
+        assert_eq!(outer_edge_barriers(left, &[right], Position::Right), vec![]);
+        assert_eq!(outer_edge_barriers(right, &[left], Position::Left), vec![]);
+
+        let edp = (1920, 0, 1920, 1080);
+        let hdmi = (-1920, -1408, 3840, 2160);
+        assert_eq!(
+            outer_edge_barriers(hdmi, &[edp], Position::Right),
+            vec![(1920, -1408, 1920, -1)]
+        );
+
+        let tall = (0, 0, 1000, 3000);
+        let small = (1000, 1000, 500, 500);
+        assert_eq!(
+            outer_edge_barriers(tall, &[small], Position::Right),
+            vec![(1000, 0, 1000, 999), (1000, 1500, 1000, 2999)]
+        );
     }
 }

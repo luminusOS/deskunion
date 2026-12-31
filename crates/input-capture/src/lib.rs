@@ -130,6 +130,10 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    /// position currently holding capture; `None` after `release()` so queued
+    /// stale input from a released capture is ignored without dropping valid
+    /// corner crossings
+    active: Option<Position>,
     clipboard_events: Option<tokio::sync::mpsc::Receiver<(Position, String)>>,
 }
 
@@ -173,6 +177,7 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
+        self.active = None;
         self.pressed_keys.clear();
         self.capture.release().await
     }
@@ -210,6 +215,7 @@ impl InputCapture {
             capture,
             id_map: Default::default(),
             pending: Default::default(),
+            active: None,
             clipboard_events,
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
@@ -253,54 +259,65 @@ impl Stream for InputCapture {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(e) = self.pending.pop_front() {
-            return Poll::Ready(Some(Ok(e)));
-        }
+        loop {
+            if let Some(e) = self.pending.pop_front() {
+                return Poll::Ready(Some(Ok(e)));
+            }
 
-        // ready
-        let event = ready!(self.capture.poll_next_unpin(cx));
+            let event = ready!(self.capture.poll_next_unpin(cx));
 
-        // stream closed
-        let event = match event {
-            Some(e) => e,
-            None => return Poll::Ready(None),
-        };
+            let event = match event {
+                Some(e) => e,
+                None => return Poll::Ready(None),
+            };
 
-        // error occurred
-        let (pos, event) = match event {
-            Ok(e) => e,
-            Err(e) => return Poll::Ready(Some(Err(e))),
-        };
+            let (pos, event) = match event {
+                Ok(e) => e,
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            };
 
-        // handle key presses
-        if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = &event
-        {
-            self.update_pressed_keys(*key, *state);
-        }
+            let len = self
+                .position_map
+                .get(&pos)
+                .map(|ids| ids.len())
+                .unwrap_or(0);
 
-        let len = self
-            .position_map
-            .get(&pos)
-            .map(|ids| ids.len())
-            .unwrap_or(0);
+            if len == 0 {
+                // Backend returned Ready, so no waker was registered; keep
+                // polling without mutating active/pressed_keys for a removed edge.
+                continue;
+            }
 
-        match len {
-            0 => Poll::Pending,
-            1 => Poll::Ready(Some(Ok((
-                self.position_map.get(&pos).expect("no id")[0],
-                event,
-            )))),
-            _ => {
-                let mut position_map = HashMap::new();
-                swap(&mut self.position_map, &mut position_map);
-                {
-                    for &id in position_map.get(&pos).expect("position") {
-                        self.pending.push_back((id, event));
-                    }
+            match &event {
+                CaptureEvent::Begin => self.active = Some(pos),
+                // Backends may still have queued events after release; drop them
+                // until a fresh Begin activates capture again.
+                CaptureEvent::Input(_) if self.active.is_none() => continue,
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
+                    self.update_pressed_keys(*key, *state);
                 }
-                swap(&mut self.position_map, &mut position_map);
+                _ => {}
+            }
 
-                Poll::Ready(Some(Ok(self.pending.pop_front().expect("event"))))
+            match len {
+                1 => {
+                    return Poll::Ready(Some(Ok((
+                        self.position_map.get(&pos).expect("no id")[0],
+                        event,
+                    ))));
+                }
+                _ => {
+                    let mut position_map = HashMap::new();
+                    swap(&mut self.position_map, &mut position_map);
+                    {
+                        for &id in position_map.get(&pos).expect("position") {
+                            self.pending.push_back((id, event));
+                        }
+                    }
+                    swap(&mut self.position_map, &mut position_map);
+
+                    return Poll::Ready(Some(Ok(self.pending.pop_front().expect("event"))));
+                }
             }
         }
     }
@@ -398,6 +415,52 @@ async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{pin::Pin, task::Context, time::Duration};
+    use tokio::{
+        sync::mpsc,
+        task::{LocalSet, spawn_local},
+        time::timeout,
+    };
+
+    struct TestCapture(mpsc::Receiver<(Position, CaptureEvent)>);
+
+    impl Stream for TestCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|e| e.map(Ok))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for TestCapture {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    fn test_capture() -> (mpsc::Sender<(Position, CaptureEvent)>, InputCapture) {
+        let (tx, rx) = mpsc::channel(10);
+        let capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+            clipboard_events: None,
+        };
+        (tx, capture)
+    }
 
     /// `release_bind = []` in config.toml used to match on every event and
     /// release the pointer right after each crossing
@@ -408,5 +471,74 @@ mod tests {
             .expect("dummy capture");
         assert!(!capture.keys_pressed(&[]));
         assert!(!capture.keys_pressed(&[scancode::Linux::KeyLeftCtrl]));
+    }
+
+    #[tokio::test]
+    async fn event_without_capture_does_not_stall_the_stream() {
+        let (tx, mut capture) = test_capture();
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Right).await.unwrap();
+        capture.destroy(1).await.unwrap();
+
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let test = async {
+            let next = spawn_local(async move { capture.next().await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send((Position::Right, CaptureEvent::Begin))
+                .await
+                .unwrap();
+            let event = timeout(Duration::from_secs(1), next)
+                .await
+                .expect("stalled")
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event, (2, CaptureEvent::Begin));
+        };
+        LocalSet::new().run_until(test).await;
+    }
+
+    #[tokio::test]
+    async fn only_input_after_a_release_is_ignored() {
+        let (tx, mut capture) = test_capture();
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Top).await.unwrap();
+        let key = |state| {
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: scancode::Linux::KeyA as u32,
+                state,
+            }))
+        };
+
+        for event in [
+            (Position::Left, CaptureEvent::Begin),
+            (Position::Top, CaptureEvent::Begin),
+            (Position::Left, key(1)),
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        for expected in [
+            (1, CaptureEvent::Begin),
+            (2, CaptureEvent::Begin),
+            (1, key(1)),
+        ] {
+            let event = timeout(Duration::from_secs(1), capture.next()).await;
+            assert_eq!(event.expect("ignored").unwrap().unwrap(), expected);
+        }
+        assert!(capture.keys_pressed(&[scancode::Linux::KeyA]));
+
+        capture.release().await.unwrap();
+        tx.send((Position::Left, key(0))).await.unwrap();
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), capture.next()).await;
+        assert_eq!(
+            event.expect("stalled").unwrap().unwrap(),
+            (1, CaptureEvent::Begin)
+        );
     }
 }
