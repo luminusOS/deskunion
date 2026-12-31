@@ -51,7 +51,7 @@ impl ScreenArrangement {
     }
 
     /// draws a drag in progress without pointer input, for screenshots
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn preview_drag(&self, drag: Option<(ClientHandle, (f64, f64), Position)>) {
         self.imp().preview_drag(drag);
     }

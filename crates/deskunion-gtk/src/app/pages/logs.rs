@@ -47,7 +47,7 @@ pub struct LogsPage {
 }
 
 impl LogsPage {
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn has_visible_entries(&self) -> bool {
         self.log.has_visible()
     }

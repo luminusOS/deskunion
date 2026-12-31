@@ -92,12 +92,12 @@ pub struct ConnectionsPage {
 }
 
 impl ConnectionsPage {
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn pending_test(&self) -> Option<&PendingTest> {
         self.pending_test.as_ref()
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn connection_error(&self) -> Option<&str> {
         self.connection_error.as_deref()
     }

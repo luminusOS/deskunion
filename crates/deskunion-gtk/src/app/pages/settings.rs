@@ -73,17 +73,17 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn port_invalid(&self) -> bool {
         self.port_error.is_some()
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub fn clipboard(&self) -> (bool, bool) {
         (self.clipboard_enabled, self.clipboard_restart_required)
     }

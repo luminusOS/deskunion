@@ -746,7 +746,7 @@ impl ScreenArrangement {
         }
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     pub(super) fn preview_drag(&self, drag: Option<(u64, (f64, f64), Position)>) {
         match drag {
             Some((handle, offset, target)) => {

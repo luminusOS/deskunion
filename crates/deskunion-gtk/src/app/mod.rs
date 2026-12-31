@@ -109,7 +109,7 @@ impl AppModel {
         self.view_stack.set_visible_child_name(page.name());
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
     fn active_page(&self) -> Page {
         self.view_stack
             .visible_child_name()
