@@ -1,4 +1,6 @@
-use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Duration};
+#[cfg(feature = "audio")]
+use std::time::Duration;
+use std::{cell::RefCell, net::SocketAddr, rc::Rc};
 
 use deskunion_proto::{Datagram, MAX_DATAGRAM_SIZE, ProtoEvent, decode};
 use local_channel::mpsc::Sender;
@@ -27,9 +29,8 @@ pub(crate) async fn read_loop(
     dtls_tx: Sender<ListenEvent>,
     ping_response: Rc<RefCell<Liveness>>,
     pinger: JoinHandle<()>,
-    #[cfg_attr(not(feature = "audio"), allow(unused_variables))] mut audio_watch: watch::Receiver<
-        AudioSettings,
-    >,
+    #[cfg_attr(not(feature = "audio"), allow(unused_variables, unused_mut))]
+    mut audio_watch: watch::Receiver<AudioSettings>,
 ) {
     let mut buf = [0u8; MAX_DATAGRAM_SIZE];
     #[cfg(feature = "audio")]

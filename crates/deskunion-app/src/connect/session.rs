@@ -12,9 +12,11 @@ use super::ConnectionEvent;
 
 /// Bound best-effort shutdown notifications so a congested or dead DTLS
 /// writer never blocks reconnection or teardown.
+#[cfg(feature = "audio")]
 const STOP_SEND_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Frames per audio datagram; amortizes DTLS sends without adding wait latency.
+#[cfg(any(feature = "audio", test))]
 pub(crate) const AUDIO_BATCH_FRAMES: usize = 3;
 
 #[cfg(feature = "audio")]
@@ -60,6 +62,7 @@ impl AbortOnDrop {
         }
     }
 
+    #[cfg(feature = "audio")]
     pub(super) async fn finish_or_abort(
         mut self,
         timeout: Duration,
@@ -131,6 +134,7 @@ pub(crate) async fn send_audio_stop_bounded(conn: &ArcConn, addr: SocketAddr) {
     }
 }
 
+#[cfg(any(feature = "audio", test))]
 pub(crate) async fn recv_audio_frame(
     rx: &mut Option<tokio::sync::mpsc::Receiver<(u32, u32, Vec<u8>)>>,
 ) -> Option<(u32, u32, Vec<u8>)> {
@@ -142,6 +146,7 @@ pub(crate) async fn recv_audio_frame(
 
 /// Send one batch of already-queued audio frames without waiting for more so
 /// input events and keepalives are never delayed.
+#[cfg(any(feature = "audio", test))]
 pub(crate) async fn send_audio_batch(
     conn: &ArcConn,
     addr: SocketAddr,
