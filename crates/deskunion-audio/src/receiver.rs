@@ -17,11 +17,49 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use crate::codec::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
 use crate::jitter::JitterBuffer;
 use crate::playback::{self, AudioPlayback, AudioSource};
 use crate::{AudioError, AudioFormat};
+
+/// Minimum wall-clock time without a single playback callback while frames are
+/// arriving before declaring the output stream silently stalled. Long enough to
+/// avoid false positives during PipeWire / Bluetooth sink startup.
+const PLAYBACK_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct StallWatch {
+    last_callbacks: u64,
+    last_pushed: u64,
+    stalled_since: Option<Instant>,
+}
+
+impl StallWatch {
+    fn new() -> Self {
+        Self {
+            last_callbacks: 0,
+            last_pushed: 0,
+            stalled_since: None,
+        }
+    }
+
+    fn check(&mut self, callbacks: u64, pushed: u64, now: Instant) -> bool {
+        let healthy = if callbacks > self.last_callbacks {
+            self.stalled_since = None;
+            true
+        } else if pushed > self.last_pushed {
+            let since = *self.stalled_since.get_or_insert(now);
+            now.duration_since(since) < PLAYBACK_STALL_TIMEOUT
+        } else {
+            self.stalled_since = None;
+            true
+        };
+        self.last_callbacks = callbacks;
+        self.last_pushed = pushed;
+        healthy
+    }
+}
 
 pub struct AudioReceiver {
     playback: Box<dyn AudioPlayback>,
@@ -30,6 +68,12 @@ pub struct AudioReceiver {
     /// device callbacks that had to emit silence because the jitter
     /// lock was held by a network push at that instant
     contended: Arc<AtomicU64>,
+    /// total output device callbacks invoked since start (heartbeat for silent stalls)
+    callbacks: Arc<AtomicU64>,
+    /// total frames pushed by the network since start
+    pushed: AtomicU64,
+    /// wall-clock stall detector
+    stall_watch: Mutex<StallWatch>,
 }
 
 /// pops the jitter buffer from inside the output device's callback.
@@ -46,10 +90,12 @@ struct JitterSource {
     frame_at: usize,
     level_bits: Arc<AtomicU32>,
     contended: Arc<AtomicU64>,
+    callbacks: Arc<AtomicU64>,
 }
 
 impl AudioSource for JitterSource {
     fn fill(&mut self, out: &mut [f32]) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
         let mut filled = 0;
         while filled < out.len() {
             if self.frame_at == self.frame.len() {
@@ -133,6 +179,7 @@ impl AudioReceiver {
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(channels, target_ms)?));
         let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let contended = Arc::new(AtomicU64::new(0));
+        let callbacks = Arc::new(AtomicU64::new(0));
 
         playback.start(
             device,
@@ -147,6 +194,7 @@ impl AudioReceiver {
                 frame_at: FRAME_SAMPLES * channels as usize,
                 level_bits: level_bits.clone(),
                 contended: contended.clone(),
+                callbacks: callbacks.clone(),
             }),
         )?;
 
@@ -155,12 +203,16 @@ impl AudioReceiver {
             jitter,
             level_bits,
             contended,
+            callbacks,
+            pushed: AtomicU64::new(0),
+            stall_watch: Mutex::new(StallWatch::new()),
         })
     }
 
     /// feed an arrived Opus frame into the jitter buffer. Cheap
     /// (a mutex lock, no I/O) — safe to call from an async task.
     pub fn push_frame(&self, seq: u32, payload: &[u8]) {
+        self.pushed.fetch_add(1, Ordering::Relaxed);
         self.jitter
             .lock()
             .expect("jitter lock poisoned")
@@ -194,12 +246,19 @@ impl AudioReceiver {
         self.playback.stop();
     }
 
-    /// false once the playback backend reported a stream error. A dead
-    /// cpal stream never calls its data callback again, so the owner
-    /// must drop this receiver and start a new one — everything
-    /// upstream (jitter buffer, connection, stats) still looks healthy.
+    /// false once the playback backend reported a stream error or stopped
+    /// pulling audio for [`PLAYBACK_STALL_TIMEOUT`] while frames kept arriving
+    /// (e.g., PipeWire sink reset without invoking cpal's error callback).
     pub fn is_healthy(&self) -> bool {
-        !self.playback.failed()
+        if self.playback.failed() {
+            return false;
+        }
+        let callbacks = self.callbacks.load(Ordering::Relaxed);
+        let pushed = self.pushed.load(Ordering::Relaxed);
+        self.stall_watch
+            .lock()
+            .expect("stall watch lock poisoned")
+            .check(callbacks, pushed, Instant::now())
     }
 
     /// device callbacks that emitted silence because the jitter lock was
@@ -295,5 +354,53 @@ mod test {
         let dummy = DummyPlayback::new();
         let counter = dummy.samples_received();
         assert_eq!(*counter.lock().expect("lock"), 0);
+    }
+
+    struct SilentStalledPlayback;
+
+    impl AudioPlayback for SilentStalledPlayback {
+        fn devices(&self) -> Result<Vec<crate::AudioDevice>, AudioError> {
+            Ok(Vec::new())
+        }
+        fn start(
+            &mut self,
+            _device: Option<&str>,
+            _format: AudioFormat,
+            _source: Box<dyn AudioSource>,
+        ) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn stalled_playback_callback_is_detected_without_false_positive_during_silence() {
+        let mut watch = StallWatch::new();
+        let t0 = Instant::now();
+
+        assert!(watch.check(0, 0, t0));
+        assert!(watch.check(0, 0, t0 + Duration::from_secs(10)));
+
+        // Startup window (< PLAYBACK_STALL_TIMEOUT) must not trigger false teardown.
+        assert!(watch.check(0, 1, t0 + Duration::from_secs(11)));
+        assert!(watch.check(0, 5, t0 + Duration::from_secs(13)));
+
+        // Silence clears the stall timer so non-consecutive hiccups never latch.
+        assert!(watch.check(0, 5, t0 + Duration::from_secs(14)));
+        assert!(watch.check(0, 6, t0 + Duration::from_secs(15)));
+
+        // Sustained stall >= PLAYBACK_STALL_TIMEOUT while frames arrive is detected.
+        assert!(!watch.check(0, 10, t0 + Duration::from_secs(15) + PLAYBACK_STALL_TIMEOUT));
+        assert!(watch.check(1, 11, t0 + Duration::from_secs(19)));
+
+        let receiver = AudioReceiver::start_with(
+            Box::new(SilentStalledPlayback),
+            None,
+            SAMPLE_RATE,
+            1,
+            crate::jitter::DEFAULT_TARGET_MS,
+        )
+        .expect("start receiver");
+        assert!(receiver.is_healthy());
     }
 }

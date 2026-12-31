@@ -165,43 +165,53 @@ impl JitterBuffer {
             self.store_packet(seq, payload);
             return;
         };
-        // wrapping distance from the next-expected seq: small values
-        // are real jitter (arrived early), huge values (near u32::MAX)
-        // are actually behind us post-wraparound — i.e. a duplicate or
-        // a frame we already popped.
         let forward = seq.wrapping_sub(next);
         if !self.started {
-            // haven't started popping yet, so `next` is only a
-            // provisional anchor from whichever frame happened to
-            // arrive first — it may not be the earliest. A small
-            // *backward* distance here means a genuinely earlier frame
-            // arrived late; retreat the anchor to include it instead
-            // of wrongly treating it as "far in the future".
+            // Haven't started popping yet, so `next` is a provisional anchor.
             let backward = next.wrapping_sub(seq);
             if backward != 0 && backward <= MAX_WINDOW_FRAMES {
                 self.next_seq = Some(seq);
-            }
-            if forward <= MAX_WINDOW_FRAMES || backward <= MAX_WINDOW_FRAMES {
                 self.store_packet(seq, payload);
+            } else if forward <= MAX_WINDOW_FRAMES {
+                self.store_packet(seq, payload);
+            } else {
+                // Sequence jumped outside the window while prebuffering (e.g., sender
+                // restarted or a large drop occurred before startup_frames arrived).
+                self.reanchor(seq, payload);
             }
         } else if forward <= MAX_WINDOW_FRAMES {
             self.store_packet(seq, payload);
-        } else if self.consecutive_plc >= MAX_CONSECUTIVE_PLC {
-            // We advanced through PLC while the source was paused/stalled.
-            // Clear any stale buffered packets, re-anchor to the resumed stream,
-            // and prebuffer again instead of classifying every future arrival as
-            // permanently late.
-            for (_, mut payload) in self.packets.drain() {
-                payload.clear();
-                if self.recycled_packets.len() < MAX_WINDOW_FRAMES as usize {
-                    self.recycled_packets.push(payload);
-                }
+        } else {
+            let backward = next.wrapping_sub(seq);
+            let brief_pause_resume = self.packets.is_empty()
+                && self.consecutive_plc >= 2
+                && backward <= self.consecutive_plc.saturating_add(2);
+            if self.consecutive_plc >= MAX_CONSECUTIVE_PLC || brief_pause_resume {
+                // Playback advanced through PLC while the sender paused (for example
+                // WASAPI loopback emitting nothing during silence). Re-anchor cleanly
+                // without letting an ancient delayed duplicate hijack the stream.
+                self.reanchor(seq, payload);
             }
-            self.next_seq = Some(seq);
-            self.store_packet(seq, payload);
-            self.started = false;
-            self.consecutive_plc = 0;
         }
+    }
+
+    fn recycle_packets(&mut self) {
+        for (_, mut payload) in self.packets.drain() {
+            payload.clear();
+            if self.recycled_packets.len() < MAX_WINDOW_FRAMES as usize {
+                self.recycled_packets.push(payload);
+            }
+        }
+    }
+
+    fn reanchor(&mut self, seq: u32, payload: &[u8]) {
+        self.recycle_packets();
+        self.next_seq = Some(seq);
+        self.store_packet(seq, payload);
+        self.started = false;
+        self.consecutive_plc = 0;
+        self.stretch_pending = false;
+        self.drift.reset();
     }
 
     fn store_packet(&mut self, seq: u32, payload: &[u8]) {
@@ -271,6 +281,16 @@ impl JitterBuffer {
                 decoded?;
             }
             None => {
+                // Once PLC has run out with an empty buffer (sender silent),
+                // emit silence without advancing `next_seq` or inflating
+                // `packets_lost` indefinitely.
+                if !stretch_hold
+                    && self.consecutive_plc >= MAX_CONSECUTIVE_PLC
+                    && self.packets.is_empty()
+                {
+                    out.fill(0.0);
+                    return Ok(());
+                }
                 // an intentional hold is concealed like any missing
                 // frame, but it is not a network loss
                 if !stretch_hold {
@@ -315,12 +335,7 @@ impl JitterBuffer {
     /// drop all buffered state — call on `AudioControl::Stop` and on
     /// reconnect (plano §3.6 step 5).
     pub fn reset(&mut self) {
-        for (_, mut payload) in self.packets.drain() {
-            payload.clear();
-            if self.recycled_packets.len() < MAX_WINDOW_FRAMES as usize {
-                self.recycled_packets.push(payload);
-            }
-        }
+        self.recycle_packets();
         self.next_seq = None;
         self.started = false;
         self.consecutive_plc = 0;
@@ -774,5 +789,87 @@ mod test {
 
         jb.reset();
         assert_eq!(jb.correction_drops, 0, "reset clears the counter");
+    }
+
+    #[test]
+    fn recovers_after_brief_wasapi_silence_pause() {
+        let frames = encode_frames(1, 8);
+        let mut jb = JitterBuffer::new(1, DEFAULT_TARGET_MS).expect("jitter buffer");
+        for (seq, payload) in frames.iter().take(4).enumerate() {
+            jb.push(seq as u32, payload);
+        }
+        for _ in 0..4 {
+            jb.pop().expect("initial playback");
+        }
+        // Brief 60 ms silence (3 PLC pops < MAX_CONSECUTIVE_PLC): next_seq advances to 7
+        // while the sender paused at seq 4.
+        for _ in 0..3 {
+            jb.pop().expect("brief silence");
+        }
+        // Sender resumes at seq 4 (behind next_seq = 7): must re-anchor cleanly instead
+        // of dropping frames 4..7.
+        for (offset, payload) in frames.iter().skip(4).enumerate() {
+            jb.push(4 + offset as u32, payload);
+        }
+        assert_eq!(jb.next_seq, Some(4));
+        assert_eq!(jb.occupancy(), 4);
+        jb.pop().expect("resumed playback");
+        assert_eq!(jb.occupancy(), 3);
+    }
+
+    #[test]
+    fn prolonged_silence_caps_packet_loss_counter() {
+        let frames = encode_frames(1, 4);
+        let mut jb = JitterBuffer::new(1, DEFAULT_TARGET_MS).expect("jitter buffer");
+        for (seq, payload) in frames.iter().enumerate() {
+            jb.push(seq as u32, payload);
+        }
+        for _ in 0..4 {
+            jb.pop().expect("initial playback");
+        }
+        for _ in 0..MAX_CONSECUTIVE_PLC + 50 {
+            jb.pop().expect("silence");
+        }
+        assert_eq!(jb.packets_lost(), u64::from(MAX_CONSECUTIVE_PLC));
+    }
+
+    #[test]
+    fn ancient_duplicate_during_brief_hiccup_cannot_hijack_stream() {
+        let frames = encode_frames(1, 8);
+        let mut jb = JitterBuffer::new(1, DEFAULT_TARGET_MS).expect("jitter buffer");
+        for (i, payload) in frames.iter().take(4).enumerate() {
+            jb.push(100 + i as u32, payload);
+        }
+        for _ in 0..4 {
+            jb.pop().expect("initial playback");
+        }
+        // Brief 2-frame hiccup (next_seq = 106, consecutive_plc = 2).
+        jb.pop().expect("plc 1");
+        jb.pop().expect("plc 2");
+
+        // An ancient delayed duplicate (seq 50) must be ignored, not hijack next_seq.
+        jb.push(50, &frames[0]);
+        assert_eq!(jb.next_seq, Some(106));
+        assert!(jb.started);
+
+        // Live stream continues cleanly.
+        jb.push(106, &frames[4]);
+        assert_eq!(jb.occupancy(), 1);
+    }
+
+    #[test]
+    fn sequence_jump_during_prebuffer_reanchors_cleanly() {
+        let frames = encode_frames(1, 6);
+        let mut jb = JitterBuffer::new(1, DEFAULT_TARGET_MS).expect("jitter buffer");
+        // Receive only 1 frame (< startup_frames = 4), then sender restarts at seq 0.
+        jb.push(500, &frames[0]);
+        assert!(!jb.started);
+        for (i, payload) in frames.iter().take(4).enumerate() {
+            jb.push(i as u32, payload);
+        }
+        assert_eq!(jb.next_seq, Some(0));
+        assert_eq!(jb.occupancy(), 4);
+        jb.pop().expect("playback starts after re-anchor");
+        assert_eq!(jb.occupancy(), 3);
     }
 }

@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::call_watch::{SessionMonitor, Signal};
 use super::calls::{CallTracker, ScanPacer};
@@ -32,7 +32,8 @@ use super::{AudioCapture, CaptureCallback};
 use crate::codec::SAMPLE_RATE;
 use crate::{AudioDevice, AudioError, AudioFormat};
 use wasapi::{
-    AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
+    AudioClient, DeviceEnumerator, DeviceEventCallbacks, DeviceEventRegistration, Direction,
+    SampleType, StreamMode, WasapiError, WaveFormat,
 };
 
 const CHANNELS: u16 = 2;
@@ -49,6 +50,9 @@ const BYTES_PER_SAMPLE: usize = 4; // 32-bit float, matches WaveFormat below
 /// how long to wait for a WASAPI buffer-ready event before checking for
 /// a stop request; keeps `stop()` responsive without busy-polling
 const EVENT_TIMEOUT_MS: u32 = 100;
+/// a wall-clock jump larger than this across a 100 ms event wait indicates
+/// Windows resumed from sleep/standby and the loopback client should be reopened
+const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(3);
 /// how long to wait before reopening the endpoint after the capture
 /// stream broke, doubling up to this ceiling
 const MAX_REOPEN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
@@ -161,8 +165,8 @@ struct OutputCapture {
     slot: usize,
     name: String,
     opened: mpsc::Receiver<Result<AudioFormat, AudioError>>,
-    stop: mpsc::Sender<()>,
-    join: JoinHandle<()>,
+    stop: Option<mpsc::Sender<()>>,
+    join: Option<JoinHandle<()>>,
     is_open: bool,
 }
 
@@ -178,8 +182,8 @@ impl OutputCapture {
             slot,
             name,
             opened,
-            stop,
-            join,
+            stop: Some(stop),
+            join: Some(join),
             is_open: false,
         }
     }
@@ -190,10 +194,69 @@ impl OutputCapture {
         }
     }
 
-    fn finish(self) {
-        let _ = self.stop.send(());
-        let _ = self.join.join();
+    fn finish(mut self) {
+        self.stop_and_join();
     }
+
+    fn stop_and_join(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for OutputCapture {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn should_stop_now(stop_rx: &mpsc::Receiver<()>) -> bool {
+    !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+}
+
+fn wait_backoff_or_stop(stop_rx: &mpsc::Receiver<()>, delay: Duration) -> bool {
+    !matches!(
+        stop_rx.recv_timeout(delay),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    )
+}
+
+/// Registers Windows audio endpoint notifications so relevant render-device
+/// changes force a clean loopback reopen instead of silently timing out forever.
+/// When `target_device_id` is `Some(id)`, unrelated endpoints are ignored.
+fn register_reopen_watcher(
+    reopen: Arc<AtomicBool>,
+    target_device_id: Option<String>,
+) -> Option<DeviceEventRegistration> {
+    let enumerator = DeviceEnumerator::new().ok()?;
+    let mut callbacks = DeviceEventCallbacks::new();
+    if target_device_id.is_none() {
+        let flag = reopen.clone();
+        callbacks.set_default_device_callback(move |direction, _, _| {
+            if direction == Direction::Render {
+                flag.store(true, Ordering::Release);
+            }
+        });
+    }
+    let flag = reopen.clone();
+    let target = target_device_id.clone();
+    callbacks.set_device_state_callback(move |device_id, _| {
+        if target.as_deref().is_none_or(|wanted| device_id == wanted) {
+            flag.store(true, Ordering::Release);
+        }
+    });
+    let flag = reopen;
+    let target = target_device_id;
+    callbacks.set_device_removed_callback(move |device_id| {
+        if target.as_deref().is_none_or(|wanted| device_id == wanted) {
+            flag.store(true, Ordering::Release);
+        }
+    });
+    enumerator.register_notification_callback(callbacks).ok()
 }
 
 /// Keeps capturing one output into the call mixer, reopening it when it breaks.
@@ -209,6 +272,9 @@ fn run_output_capture(
     }
     let mut announced = false;
     let mut backoff = INITIAL_REOPEN_BACKOFF;
+    let reopen_requested = Arc::new(AtomicBool::new(false));
+    let _device_watch =
+        register_reopen_watcher(reopen_requested.clone(), Some(device_id.to_owned()));
     loop {
         let ran_since = Instant::now();
         let calls = calls.clone();
@@ -224,6 +290,7 @@ fn run_output_capture(
             Some(device_id),
             &mut on_data,
             stop_rx,
+            &reopen_requested,
             &format_tx,
             &mut announced,
         ) {
@@ -234,7 +301,7 @@ fn run_output_capture(
         if ran_since.elapsed() >= STABLE_RUN_RESETS_BACKOFF {
             backoff = INITIAL_REOPEN_BACKOFF;
         }
-        if stop_rx.recv_timeout(backoff).is_ok() {
+        if wait_backoff_or_stop(stop_rx, backoff) {
             return;
         }
         backoff = (backoff * 2).min(MAX_REOPEN_BACKOFF);
@@ -270,18 +337,25 @@ fn run_call_watch(
     'watch: loop {
         let now = Instant::now();
         let wanted = tracker.update(now, &monitor.active_call_outputs());
-        captures.retain(|id, capture| {
-            let keep = wanted.contains(id);
-            if !keep {
+        let removed: Vec<String> = captures
+            .keys()
+            .filter(|id| !wanted.contains(id))
+            .cloned()
+            .collect();
+        for id in removed {
+            if let Some(capture) = captures.remove(&id) {
+                let slot = capture.slot;
                 log::info!("Teams stopped playing on {}; releasing it", capture.name);
+                // Join the capture thread before clearing the mixer slot so no
+                // in-flight sample can be pushed back after `clear_source`.
+                capture.finish();
                 calls
                     .mixer
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .clear_source(capture.slot);
+                    .clear_source(slot);
             }
-            keep
-        });
+        }
         for id in wanted {
             if captures.contains_key(&id) {
                 continue;
@@ -519,12 +593,17 @@ impl AudioCapture for WasapiCapture {
                 });
             }
 
-            // a broken capture used to end the thread with a single
-            // warning: the encode thread then slept forever on an empty
-            // ring and audio stopped while the connection stayed up.
-            // Reopen instead.
             let mut announced = false;
             let mut backoff = INITIAL_REOPEN_BACKOFF;
+            let reopen_requested = Arc::new(AtomicBool::new(false));
+            let watched_device = match source {
+                CaptureSource::ProcessLoopback => None,
+                CaptureSource::EndpointLoopback => device_id
+                    .as_deref()
+                    .filter(|id| *id != "process-loopback")
+                    .map(str::to_owned),
+            };
+            let _device_watch = register_reopen_watcher(reopen_requested.clone(), watched_device);
             loop {
                 let ran_since = std::time::Instant::now();
                 match run_capture(
@@ -532,12 +611,13 @@ impl AudioCapture for WasapiCapture {
                     device_id.as_deref(),
                     &mut on_data,
                     &stop_rx,
+                    &reopen_requested,
                     &format_tx,
                     &mut announced,
                 ) {
                     Ok(CaptureRun::Stopped) => break,
                     Ok(CaptureRun::Interrupted) => {
-                        log::error!(
+                        log::warn!(
                             "wasapi loopback capture was interrupted; reopening the endpoint"
                         );
                     }
@@ -552,16 +632,10 @@ impl AudioCapture for WasapiCapture {
                         );
                     }
                 }
-                // a run that streamed for a while was not part of the
-                // burst this backoff is pacing. Without this the delay
-                // only ever grows, so after a handful of unrelated
-                // endpoint changes over a session (default-device switch,
-                // format change) every later interruption costs the full
-                // MAX_REOPEN_BACKOFF of silence instead of 200 ms.
                 if ran_since.elapsed() >= STABLE_RUN_RESETS_BACKOFF {
                     backoff = INITIAL_REOPEN_BACKOFF;
                 }
-                if stop_rx.recv_timeout(backoff).is_ok() {
+                if wait_backoff_or_stop(&stop_rx, backoff) {
                     break;
                 }
                 backoff = (backoff * 2).min(MAX_REOPEN_BACKOFF);
@@ -592,9 +666,11 @@ fn run_capture(
     device_id: Option<&str>,
     on_data: &mut CaptureCallback,
     stop_rx: &mpsc::Receiver<()>,
+    reopen_requested: &AtomicBool,
     format_tx: &mpsc::Sender<Result<AudioFormat, AudioError>>,
     announced: &mut bool,
 ) -> Result<CaptureRun, AudioError> {
+    reopen_requested.store(false, Ordering::Release);
     let mut audio_client = match source {
         CaptureSource::ProcessLoopback => {
             AudioClient::new_application_loopback_client(std::process::id(), false)?
@@ -653,9 +729,26 @@ fn run_capture(
 
     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(BYTES_PER_SAMPLE * 4096);
     let mut samples = Vec::with_capacity(4096);
+    let mut last_tick = Instant::now();
+    let mut last_wall = SystemTime::now();
     let outcome = loop {
-        if stop_rx.try_recv().is_ok() {
+        if should_stop_now(stop_rx) {
             break CaptureRun::Stopped;
+        }
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let wall_jumped = wall
+            .duration_since(last_wall)
+            .is_ok_and(|delta| delta >= WAKE_JUMP_THRESHOLD);
+        if now.duration_since(last_tick) >= WAKE_JUMP_THRESHOLD || wall_jumped {
+            log::info!("detected system sleep/resume during WASAPI loopback; reopening capture");
+            break CaptureRun::Interrupted;
+        }
+        last_tick = now;
+        last_wall = wall;
+        if reopen_requested.swap(false, Ordering::AcqRel) {
+            log::info!("Windows render output changed; reopening WASAPI loopback capture");
+            break CaptureRun::Interrupted;
         }
         match event_handle.wait_for_event(EVENT_TIMEOUT_MS) {
             Ok(()) => {}
