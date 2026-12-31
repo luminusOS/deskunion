@@ -1,7 +1,7 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -472,7 +472,7 @@ const DEFAULT_AUDIO_BUFFER_MS: u32 = 80;
 
 /// resolved (defaults-applied) audio settings — see
 /// `deskunion/DESKUNION_AUDIO_PLAN.md` §5.3.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSettings {
     pub send: bool,
     pub receive: bool,
@@ -565,6 +565,9 @@ impl Config {
                     event.kind,
                     EventKind::Create(_)
                         | EventKind::Modify(ModifyKind::Data(_))
+                        | EventKind::Modify(ModifyKind::Name(
+                            RenameMode::To | RenameMode::Both | RenameMode::Any,
+                        ))
                         | EventKind::Remove(_)
                 )
                 && self.read_from_disk()?
@@ -645,8 +648,11 @@ impl Config {
     pub fn authorized_fingerprints(&self) -> HashMap<String, String> {
         self.config_toml
             .as_ref()
-            .and_then(|c| c.authorized_fingerprints.clone())
-            .unwrap_or_default()
+            .and_then(|c| c.authorized_fingerprints.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|(fingerprint, desc)| (fingerprint.to_lowercase(), desc.clone()))
+            .collect()
     }
 
     /// path to certificate
@@ -948,5 +954,70 @@ mod server_pin_tests {
         other_port.port = DEFAULT_PORT + 1;
         config.set_server_endpoint(other_port);
         assert_eq!(config.server_fingerprint, None);
+    }
+
+    #[test]
+    fn authorized_fingerprints_are_lowercased_on_load() {
+        use super::*;
+        let config_toml: ConfigToml =
+            toml::from_str("[authorized_fingerprints]\n\"BC:05:AB:7A\" = \"laptop\"\n").unwrap();
+        let (_tx, watch_rx) = tokio::sync::mpsc::channel(1);
+        let config = Config {
+            args: Args::parse_from(["deskunion"]),
+            cert_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            config_toml: Some(config_toml),
+            watcher: RecommendedWatcher::new(
+                |_: notify::Result<notify::Event>| {},
+                notify::Config::default(),
+            )
+            .unwrap(),
+            watch_rx,
+        };
+        assert_eq!(
+            config.authorized_fingerprints(),
+            HashMap::from([("bc:05:ab:7a".to_string(), "laptop".to_string())])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn config_is_reloaded_when_replaced_by_rename() {
+        use super::*;
+        let dir = env::temp_dir().join(format!("deskunion-reload-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let new_path = dir.join("config.toml.new");
+        fs::write(&config_path, "port = 4242\n").unwrap();
+        fs::write(&new_path, "port = 4243\n").unwrap();
+
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        let watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.blocking_send(res);
+            },
+            notify::Config::default(),
+        )
+        .unwrap();
+        let mut config = Config {
+            args: Args::parse_from(["deskunion"]),
+            cert_path: PathBuf::new(),
+            config_path: config_path.clone(),
+            config_dir: dir.clone(),
+            config_toml: Some(toml::from_str("port = 4242\n").unwrap()),
+            watcher,
+            watch_rx,
+        };
+        config.watch().unwrap();
+
+        fs::rename(&new_path, &config_path).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), config.changed())
+            .await
+            .expect("config not reloaded")
+            .unwrap();
+
+        assert_eq!(config.port(), 4243);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,10 @@ use input_capture::{
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use local_channel::mpsc::{Receiver, Sender, channel};
-use tokio::task::{JoinHandle, spawn_local};
+use tokio::{
+    sync::watch,
+    task::{JoinHandle, spawn_local},
+};
 use tokio_util::sync::CancellationToken;
 use webrtc_dtls::crypto::Certificate;
 
@@ -111,7 +114,7 @@ enum CaptureRequest {
         // boxed: a Certificate dwarfs every other variant of this enum
         cert: Box<Certificate>,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-        audio: crate::config::AudioSettings,
+        audio: watch::Receiver<crate::config::AudioSettings>,
     },
     /// tear down the DTLS listener (leaving server mode) — in client
     /// mode nothing accepts connections, so no socket stays open
@@ -227,7 +230,7 @@ impl Capture {
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-        audio: crate::config::AudioSettings,
+        audio: watch::Receiver<crate::config::AudioSettings>,
     ) {
         self.request_tx
             .send(CaptureRequest::StartListening {
@@ -372,6 +375,19 @@ impl CaptureTask {
                         log::info!(
                             "paired device {fingerprint} connected from {addr} (client {handle})"
                         );
+                        // If this client currently owns pointer capture on an old
+                        // session, clear handoff state so the replacement session
+                        // receives a fresh Enter/Ack instead of raw Input.
+                        if self.active_client == Some(handle) {
+                            self.active_client = None;
+                            self.state = State::WaitingForAck;
+                            self.pending_local_clipboard = None;
+                            self.last_sent_clipboard_text = None;
+                            self.clipboard_assembler.reset();
+                            if let Some(listener) = &self.listener {
+                                listener.clear_clipboard_text();
+                            }
+                        }
                         self.client_manager.set_active_addr(handle, Some(addr));
                         // the first Pong(emulation_active) turns this on
                         self.client_manager.set_alive(handle, false);
@@ -535,7 +551,7 @@ impl CaptureTask {
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-        audio: crate::config::AudioSettings,
+        audio: watch::Receiver<crate::config::AudioSettings>,
     ) {
         if self.listener.is_some() {
             return;
@@ -882,7 +898,15 @@ impl CaptureTask {
                                     }
                             }
                         }
-                        event => self.handle_listen_event(event).await,
+                        event => {
+                            self.handle_listen_event(event).await;
+                            // If a reconnect cleared `active_client` while the
+                            // pointer was captured, release the backend grab too.
+                            if active_before.is_some() && self.active_client.is_none() {
+                                capture.take_pressed_keys();
+                                capture.release().await?;
+                            }
+                        }
                     }
                     self.sync_barriers(capture, active_before).await?;
                 },

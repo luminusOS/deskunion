@@ -1,7 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    config::{Config, ConfigClient, ServerEndpoint},
+    config::{AudioSettings, Config, ConfigClient, ServerEndpoint},
     connect::{DeskunionConnection, ServerTarget},
     crypto,
     dns::{DnsEvent, DnsResolver},
@@ -21,7 +21,11 @@ use std::{
     sync::{Arc, RwLock},
 };
 use thiserror::Error;
-use tokio::{process::Command, signal, sync::Notify};
+use tokio::{
+    process::Command,
+    signal,
+    sync::{Notify, watch},
+};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -69,6 +73,8 @@ pub struct Service {
     capture_status: Status,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
+    /// live audio settings channel observed by active DTLS sessions
+    audio_tx: watch::Sender<AudioSettings>,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -102,6 +108,7 @@ impl Service {
         let frontend_listener = AsyncFrontendListener::new().await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let (audio_tx, _audio_rx) = watch::channel(config.audio_settings());
         // The connection direction is inverted relative to historical
         // lan-mouse: the capture side (server) listens and authorizes
         // incoming devices; the emulation side (client) dials out to the
@@ -119,13 +126,13 @@ impl Service {
                     cert.clone(),
                     authorized_keys.clone(),
                     client_manager.clone(),
-                    config.audio_settings(),
+                    audio_tx.subscribe(),
                 )
                 .await?,
             ),
             OperationMode::Client | OperationMode::Unconfigured => None,
         };
-        let conn = DeskunionConnection::new(cert.clone(), config.audio_settings());
+        let conn = DeskunionConnection::new(cert.clone(), audio_tx.subscribe());
 
         // Input permissions are requested lazily according to the selected
         // role. Historically both tasks started here, which caused two OS
@@ -168,6 +175,7 @@ impl Service {
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             emulation_status: Default::default(),
+            audio_tx,
             incoming_conn_info: Default::default(),
             server_mismatch: None,
             incoming_conns: Default::default(),
@@ -267,9 +275,13 @@ impl Service {
                 }
             }
             FrontendRequest::ReconnectNow => {
-                if self.operation_mode == OperationMode::Client
-                    && self.emulation_status == Status::Enabled
-                {
+                if self.operation_mode == OperationMode::Client {
+                    if self.emulation_status != Status::Enabled {
+                        self.emulation.reenable();
+                    }
+                    if let Some(target) = self.server_target() {
+                        self.emulation.set_server(Some(target));
+                    }
                     self.emulation.reconnect_now();
                 }
             }
@@ -315,40 +327,22 @@ impl Service {
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SetAudioSend(enabled) => {
-                let mut audio = self.config.audio_settings();
-                audio.send = enabled;
-                self.config.set_audio_settings(audio);
-                self.save_config();
-                self.notify_audio_status();
+                self.update_audio_settings(|audio| audio.send = enabled);
             }
             FrontendRequest::SetAudioReceive(enabled) => {
-                let mut audio = self.config.audio_settings();
-                audio.receive = enabled;
-                self.config.set_audio_settings(audio);
-                self.save_config();
-                self.notify_audio_status();
+                self.update_audio_settings(|audio| audio.receive = enabled);
             }
             FrontendRequest::UpdateAudioSettings { bitrate, buffer_ms } => {
-                let mut audio = self.config.audio_settings();
-                audio.bitrate = bitrate;
-                audio.buffer_ms = buffer_ms;
-                self.config.set_audio_settings(audio);
-                self.save_config();
-                self.notify_audio_status();
+                self.update_audio_settings(|audio| {
+                    audio.bitrate = bitrate;
+                    audio.buffer_ms = buffer_ms;
+                });
             }
             FrontendRequest::SetAudioCaptureDevice(device) => {
-                let mut audio = self.config.audio_settings();
-                audio.capture_device = device;
-                self.config.set_audio_settings(audio);
-                self.save_config();
-                self.notify_audio_status();
+                self.update_audio_settings(|audio| audio.capture_device = device);
             }
             FrontendRequest::SetAudioPlaybackDevice(device) => {
-                let mut audio = self.config.audio_settings();
-                audio.playback_device = device;
-                self.config.set_audio_settings(audio);
-                self.save_config();
-                self.notify_audio_status();
+                self.update_audio_settings(|audio| audio.playback_device = device);
             }
             FrontendRequest::EnumerateAudioDevices => self.enumerate_audio_devices(),
             FrontendRequest::SetClipboardEnabled(enabled) => {
@@ -366,13 +360,16 @@ impl Service {
         });
     }
 
-    /// broadcast current audio settings. Note: these settings are read
-    /// fresh by each new connection (`listen.rs`/`connect.rs`, Fase 4)
-    /// but not yet live-pushed into already-running `AudioSender`/
-    /// `AudioReceiver` instances — same "takes effect on
-    /// reconnect/restart" behavior as `capture_backend`/
-    /// `emulation_backend`. Live-reload is a follow-up, not a
-    /// regression from any prior working behavior.
+    /// Persist audio setting changes and push them live to active sessions.
+    fn update_audio_settings(&mut self, mutate: impl FnOnce(&mut AudioSettings)) {
+        let mut audio = self.config.audio_settings();
+        mutate(&mut audio);
+        self.config.set_audio_settings(audio.clone());
+        self.audio_tx.send_replace(audio);
+        self.save_config();
+        self.notify_audio_status();
+    }
+
     fn notify_audio_status(&mut self) {
         let audio = self.config.audio_settings();
         self.notify_frontend(FrontendEvent::AudioStatus {
@@ -457,6 +454,7 @@ impl Service {
         if self.operation_mode == OperationMode::Client {
             self.push_server_target();
         }
+        self.audio_tx.send_replace(self.config.audio_settings());
         // a hand-edited pin or endpoint may have settled the reported change
         if self.server_mismatch.as_ref().is_some_and(|(expected, _)| {
             self.config.server_fingerprint().as_deref() != Some(expected.as_str())
@@ -946,7 +944,7 @@ impl Service {
                         self.port,
                         self.cert.clone(),
                         self.authorized_keys.clone(),
-                        self.config.audio_settings(),
+                        self.audio_tx.subscribe(),
                     );
                     self.capture.reenable();
                 } else {
@@ -1006,7 +1004,7 @@ impl Service {
                     self.port,
                     self.cert.clone(),
                     self.authorized_keys.clone(),
-                    self.config.audio_settings(),
+                    self.audio_tx.subscribe(),
                 );
                 for handle in self.client_manager.active_clients() {
                     if let Some(pos) = self.client_manager.get_pos(handle) {
@@ -1041,6 +1039,7 @@ impl Service {
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
+        let fp = fp.to_lowercase();
         self.authorized_keys.write().expect("lock").remove(&fp);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));

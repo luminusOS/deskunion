@@ -1,12 +1,155 @@
 use deskunion_proto::{
-    ClipboardTextFragment, MAX_CLIPBOARD_FRAGMENT_SIZE, MAX_CLIPBOARD_TEXT_SIZE,
+    ClipboardTextFragment, DatagramRef, MAX_CLIPBOARD_FRAGMENT_SIZE, MAX_CLIPBOARD_TEXT_SIZE,
+    MAX_DATAGRAM_SIZE, encode_into,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::spawn_local;
+use webrtc_util::Conn;
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT_TRANSFERS: usize = 4;
 const MAX_RECENT_TRANSFERS: usize = 32;
+const CLIPBOARD_ACK_RETRY_DELAY: Duration = Duration::from_millis(120);
+const CLIPBOARD_MAX_ATTEMPTS: usize = 3;
+
+pub(crate) type ArcConn = Arc<dyn Conn + Send + Sync>;
+
+/// Shared single-worker clipboard transport over DTLS connections.
+/// Eliminates duplicate fragmentation, retry, and ACK state between the
+/// client dialer (`connect`) and server listener (`listen`).
+#[derive(Clone, Default)]
+pub(crate) struct ClipboardTransport {
+    queue: Rc<RefCell<ClipboardSendQueue>>,
+}
+
+impl ClipboardTransport {
+    pub(crate) fn send_text<F, Fut>(
+        &self,
+        addr: SocketAddr,
+        transfer_id: u32,
+        text: &str,
+        lookup_conn: F,
+    ) where
+        F: Fn(SocketAddr) -> Fut + 'static,
+        Fut: Future<Output = Option<ArcConn>> + 'static,
+    {
+        if text.len() > MAX_CLIPBOARD_TEXT_SIZE || text.contains('\0') {
+            log::warn!(
+                "dropping invalid or oversized clipboard text ({} bytes)",
+                text.len()
+            );
+            return;
+        }
+        let queue = self.queue.clone();
+        let start_worker = queue.borrow_mut().enqueue(PendingClipboardSend {
+            addr,
+            transfer_id,
+            text: text.to_owned(),
+        });
+        if !start_worker {
+            return;
+        }
+        spawn_local(async move {
+            loop {
+                let generation = queue.borrow().generation();
+                let Some(send) = queue.borrow_mut().take() else {
+                    if queue.borrow_mut().finish_or_continue() {
+                        continue;
+                    }
+                    break;
+                };
+                queue.borrow_mut().begin_ack(send.addr, send.transfer_id);
+                if let Some(conn) = lookup_conn(send.addr).await {
+                    for attempt in 0..CLIPBOARD_MAX_ATTEMPTS {
+                        let sent = send_fragments(&conn, &send, &queue, generation).await;
+                        if !sent || queue.borrow().ack_received(send.addr, send.transfer_id) {
+                            break;
+                        }
+                        if attempt + 1 < CLIPBOARD_MAX_ATTEMPTS {
+                            let notify = queue.borrow().ack_notifier();
+                            tokio::select! {
+                                _ = notify.notified() => {},
+                                _ = tokio::time::sleep(CLIPBOARD_ACK_RETRY_DELAY) => {},
+                            }
+                            if queue.borrow().ack_received(send.addr, send.transfer_id) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                queue.borrow_mut().finish_ack(send.addr, send.transfer_id);
+            }
+        });
+    }
+
+    pub(crate) fn send_ack<F, Fut>(&self, addr: SocketAddr, transfer_id: u32, lookup_conn: F)
+    where
+        F: FnOnce(SocketAddr) -> Fut + 'static,
+        Fut: Future<Output = Option<ArcConn>> + 'static,
+    {
+        spawn_local(async move {
+            if let Some(conn) = lookup_conn(addr).await {
+                let mut packet = [0u8; 5];
+                if let Ok(len) = encode_into(DatagramRef::ClipboardAck(transfer_id), &mut packet)
+                    && let Err(error) = conn.send(&packet[..len]).await
+                {
+                    log::debug!("clipboard ack to {addr} failed: {error}");
+                }
+            }
+        });
+    }
+
+    pub(crate) fn acknowledge(&self, addr: SocketAddr, transfer_id: u32) {
+        self.queue.borrow_mut().acknowledge(addr, transfer_id);
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.queue.borrow_mut().cancel();
+    }
+}
+
+async fn send_fragments(
+    conn: &ArcConn,
+    send: &PendingClipboardSend,
+    queue: &Rc<RefCell<ClipboardSendQueue>>,
+    generation: u64,
+) -> bool {
+    let count = send.text.len().max(1).div_ceil(MAX_CLIPBOARD_FRAGMENT_SIZE) as u16;
+    for index in 0..count {
+        if queue.borrow().generation() != generation {
+            return false;
+        }
+        let start = index as usize * MAX_CLIPBOARD_FRAGMENT_SIZE;
+        let end = (start + MAX_CLIPBOARD_FRAGMENT_SIZE).min(send.text.len());
+        let mut packet = [0u8; MAX_DATAGRAM_SIZE];
+        let len = match encode_into(
+            DatagramRef::ClipboardText {
+                transfer_id: send.transfer_id,
+                index,
+                count,
+                payload: &send.text.as_bytes()[start..end],
+            },
+            &mut packet,
+        ) {
+            Ok(len) => len,
+            Err(error) => {
+                log::warn!("failed to encode clipboard text: {error}");
+                return false;
+            }
+        };
+        if let Err(error) = conn.send(&packet[..len]).await {
+            log::debug!("clipboard send to {} stopped: {error}", send.addr);
+            return false;
+        }
+    }
+    true
+}
 
 pub(crate) struct PendingClipboardSend {
     pub(crate) addr: std::net::SocketAddr,
