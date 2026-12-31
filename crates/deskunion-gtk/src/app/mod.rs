@@ -1,6 +1,6 @@
-//! The main window: navigation between the pages, the dialogs and toasts
-//! they share, and the tray. Pages own their widgets (see `pages`); the
-//! window owns the `Session` they all read.
+//! The main window: `AdwViewSwitcher` / `AdwViewSwitcherBar` navigation between
+//! Connections, Audio, and Logs; `AdwPreferencesDialog` (`Ctrl+,`) for
+//! settings; shared dialogs, toasts, and system tray integration.
 
 mod copy;
 mod navigation;
@@ -8,9 +8,6 @@ mod pages;
 mod session;
 #[cfg(all(test, target_os = "linux", feature = "ui-tests"))]
 mod ui_tests;
-
-use std::cell::Cell;
-use std::rc::Rc;
 
 use adw::prelude::*;
 use relm4::prelude::*;
@@ -33,8 +30,9 @@ use pages::logs::{LogsMsg, LogsPage};
 use pages::settings::{SettingsInit, SettingsMsg, SettingsPage};
 use session::Session;
 
-/// Below this width the sidebar fills the window and pages open on top of it.
-const COLLAPSE_BELOW: &str = "max-width: 600sp";
+/// Below this width the view switcher moves into the bottom bar and the header
+/// bar displays the window title and status subtitle instead.
+const NARROW_BREAKPOINT: &str = "max-width: 600sp";
 
 pub struct AppInit {
     pub app: adw::Application,
@@ -47,6 +45,8 @@ pub enum AppMsg {
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     Tray(crate::tray::TrayCommand),
     NavigateTo(Page),
+    OpenPreferences,
+    ToggleSharing,
     Page(PageOutput),
     AddClientPairRequested(ClientConfig),
     AddClientCancelled,
@@ -64,11 +64,11 @@ pub struct AppModel {
     writer: FrontendRequestWriter,
     root: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
-    split_view: adw::NavigationSplitView,
-    page_stack: gtk::Stack,
-    /// read by the sidebar's selection handler, which runs outside `update`
-    page: Rc<Cell<Page>>,
+    view_stack: adw::ViewStack,
+    narrow_title: adw::WindowTitle,
     session: Session,
+    server_form_pending: bool,
+    server_test_pending: bool,
     error_toast: Option<adw::Toast>,
 
     connections: Controller<ConnectionsPage>,
@@ -95,7 +95,7 @@ impl AppModel {
         self.toast_overlay.add_toast(adw::Toast::new(text));
     }
 
-    /// errors stay until dismissed; a newer one replaces the older
+    /// Errors stay until dismissed; a newer one replaces the older.
     fn show_error(&mut self, text: &str) {
         if let Some(previous) = self.error_toast.take() {
             previous.dismiss();
@@ -106,12 +106,21 @@ impl AppModel {
     }
 
     fn navigate(&mut self, page: Page) {
-        self.page.set(page);
-        self.page_stack.set_visible_child_name(page.name());
-        self.split_view.set_show_content(true);
+        self.view_stack.set_visible_child_name(page.name());
     }
 
-    /// pushes the session to the pages that read it
+    #[cfg(all(test, feature = "ui-tests"))]
+    fn active_page(&self) -> Page {
+        self.view_stack
+            .visible_child_name()
+            .map(|name| Page::from_name(&name))
+            .unwrap_or(Page::Connections)
+    }
+
+    fn open_preferences(&self) {
+        self.settings.widget().present(Some(&self.root));
+    }
+
     fn set_session(&mut self, session: Session) {
         if session == self.session {
             return;
@@ -130,8 +139,18 @@ impl AppModel {
     }
 
     fn set_running(&mut self, running: bool) {
-        self.update_session(|session| session.wanted_running = running);
+        self.update_session(|session| {
+            session.wanted_running = running;
+            if !running {
+                session.reconnecting = false;
+            }
+        });
         self.request(FrontendRequest::SetServiceRunning(running));
+    }
+
+    fn reconnect_now(&mut self) {
+        self.update_session(Session::mark_reconnecting);
+        self.request(FrontendRequest::ReconnectNow);
     }
 
     fn set_mode(&mut self, mode: OperationMode) {
@@ -166,7 +185,7 @@ impl AppModel {
         use crate::tray::TrayCommand;
         match command {
             TrayCommand::SetRunning(on) => self.set_running(on),
-            TrayCommand::ReconnectNow => self.request(FrontendRequest::ReconnectNow),
+            TrayCommand::ReconnectNow => self.reconnect_now(),
             TrayCommand::SetClientShared(handle, on) => {
                 self.request(FrontendRequest::Activate(handle, on));
             }
@@ -179,8 +198,10 @@ impl AppModel {
             PageOutput::Toast(text) => self.toast(&text),
             PageOutput::Error(text) => self.show_error(&text),
             PageOutput::SetMode(mode) => self.set_mode(mode),
-            PageOutput::ToggleSharing => self.set_running(!self.session.service_running()),
             PageOutput::StartSharing => self.set_running(true),
+            PageOutput::ReconnectNow => self.reconnect_now(),
+            PageOutput::ServerFormPending(pending) => self.server_form_pending = pending,
+            PageOutput::ServerTestPending(pending) => self.server_test_pending = pending,
             PageOutput::OpenFingerprintDialog(fingerprint) => {
                 self.open_fingerprint_dialog(sender, fingerprint);
             }
@@ -214,7 +235,6 @@ impl AppModel {
             }
             _ => {}
         }
-        // the session first, so the pages see the state the event leads to
         self.update_session(|session| session.apply(&event));
         let event = Box::new(event);
         self.logs.emit(LogsMsg::Frontend(event.clone()));
@@ -304,67 +324,64 @@ impl SimpleComponent for AppModel {
             set_application: Some(&init.app),
             set_width_request: 360,
             set_height_request: 294,
-            set_default_width: 1100,
-            set_default_height: 750,
+            set_default_width: 960,
+            set_default_height: 700,
             set_title: Some("DeskUnion"),
             set_icon_name: Some("org.luminusos.DeskUnion"),
 
             #[name(toast_overlay)]
             adw::ToastOverlay {
-                #[name(split_view)]
-                adw::NavigationSplitView {
-                    set_min_sidebar_width: 200.0,
-                    set_max_sidebar_width: 260.0,
-
-                    #[wrap(Some)]
-                    set_sidebar = &adw::NavigationPage {
-                        set_title: "DeskUnion",
-                        set_tag: Some("sidebar"),
-
-                        #[wrap(Some)]
-                        set_child = &adw::ToolbarView {
-                            add_top_bar = &adw::HeaderBar {
-                                #[name(primary_menu)]
-                                pack_end = &gtk::MenuButton {
-                                    set_icon_name: "open-menu-symbolic",
-                                    set_tooltip_text: Some("Main menu"),
-                                    update_property: &[gtk::accessible::Property::Label("Main menu")],
-                                    set_primary: true,
+                #[name(toolbar_view)]
+                adw::ToolbarView {
+                    #[name(header_bar)]
+                    add_top_bar = &adw::HeaderBar {
+                        #[name(service_toggle)]
+                        pack_start = &gtk::Button {
+                            #[watch]
+                            set_visible: model.session.mode != OperationMode::Unconfigured,
+                            #[watch]
+                            set_sensitive: !model.server_test_pending,
+                            #[watch]
+                            set_label: if model.session.service_running() { "Stop" } else { "Start" },
+                            #[watch]
+                            set_tooltip_text: Some(if model.session.service_running() {
+                                "Stop Sharing"
+                            } else {
+                                "Start Sharing"
+                            }),
+                            #[watch]
+                            update_property: &[gtk::accessible::Property::Label(
+                                if model.session.service_running() {
+                                    "Stop Sharing"
+                                } else {
+                                    "Start Sharing"
                                 },
-                            },
+                            )],
+                            #[watch]
+                            set_class_active: (
+                                "suggested-action",
+                                !model.session.service_running() && !model.server_form_pending
+                            ),
+                            connect_clicked => AppMsg::ToggleSharing,
+                        },
 
-                            #[wrap(Some)]
-                            set_content = &gtk::ScrolledWindow {
-                                set_hscrollbar_policy: gtk::PolicyType::Never,
+                        set_title_widget: Some(&view_switcher_widget),
 
-                                #[local_ref]
-                                nav_list -> gtk::ListBox {
-                                    add_css_class: "navigation-sidebar",
-                                    #[watch]
-                                    select_row: nav_list.row_at_index(model.page.get().index()).as_ref(),
-                                    // GTK can select a row while restoring focus after a
-                                    // reflow; only activating a row navigates
-                                    connect_row_selected[current = model.page.clone()] => move |nav, row| {
-                                        let index = current.get().index();
-                                        if row.map(|row| row.index()) != Some(index) {
-                                            nav.select_row(nav.row_at_index(index).as_ref());
-                                        }
-                                    },
-                                    connect_row_activated[sender] => move |_, row| {
-                                        sender.input(AppMsg::NavigateTo(Page::from_index(row.index())));
-                                    },
-                                },
-                            },
+                        #[name(primary_menu)]
+                        pack_end = &gtk::MenuButton {
+                            set_icon_name: "open-menu-symbolic",
+                            set_tooltip_text: Some("Main Menu"),
+                            update_property: &[gtk::accessible::Property::Label("Main Menu")],
+                            set_primary: true,
                         },
                     },
 
-                    #[wrap(Some)]
-                    set_content = &adw::NavigationPage {
-                        set_tag: Some("content"),
-                        #[watch]
-                        set_title: model.page.get().title(),
+                    set_content: Some(&model.view_stack),
 
-                        set_child: Some(&model.page_stack),
+                    #[name(view_switcher_bar)]
+                    add_bottom_bar = &adw::ViewSwitcherBar {
+                        set_stack: Some(&model.view_stack),
+                        set_reveal: false,
                     },
                 },
             },
@@ -396,32 +413,35 @@ impl SimpleComponent for AppModel {
             .launch(SettingsInit { hostname })
             .forward(sender.input_sender(), AppMsg::Page);
 
-        let page_stack = gtk::Stack::new();
-        page_stack.add_named(connections.widget(), Some(Page::Connections.name()));
-        page_stack.add_named(audio.widget(), Some(Page::Audio.name()));
-        page_stack.add_named(logs.widget(), Some(Page::Logs.name()));
-        page_stack.add_named(settings.widget(), Some(Page::Settings.name()));
-
-        let nav_list = gtk::ListBox::new();
-        for page in Page::ALL {
-            let label = gtk::Label::builder()
-                .label(page.title())
-                .xalign(0.0)
-                .build();
-            let content = gtk::Box::builder().spacing(12).build();
-            content.append(&gtk::Image::from_icon_name(page.icon()));
-            content.append(&label);
-            nav_list.append(&content);
+        let view_stack = adw::ViewStack::new();
+        for (page, child) in [
+            (
+                Page::Connections,
+                connections.widget().upcast_ref::<gtk::Widget>(),
+            ),
+            (Page::Audio, audio.widget().upcast_ref::<gtk::Widget>()),
+            (Page::Logs, logs.widget().upcast_ref::<gtk::Widget>()),
+        ] {
+            view_stack.add_titled_with_icon(child, Some(page.name()), page.title(), page.icon());
         }
+
+        let view_switcher_widget = adw::ViewSwitcher::builder()
+            .stack(&view_stack)
+            .policy(adw::ViewSwitcherPolicy::Wide)
+            .build();
+
+        let session = Session::default();
+        let narrow_title = adw::WindowTitle::new("DeskUnion", &session.status());
 
         let mut model = AppModel {
             writer: init.writer,
             root: root.clone(),
             toast_overlay: adw::ToastOverlay::new(),
-            split_view: adw::NavigationSplitView::new(),
-            page_stack,
-            page: Rc::new(Cell::new(Page::Connections)),
-            session: Session::default(),
+            view_stack,
+            narrow_title: narrow_title.clone(),
+            session,
+            server_form_pending: false,
+            server_test_pending: false,
             error_toast: None,
             connections,
             audio,
@@ -437,13 +457,35 @@ impl SimpleComponent for AppModel {
 
         let widgets = view_output!();
         model.toast_overlay = widgets.toast_overlay.clone();
-        model.split_view = widgets.split_view.clone();
 
         let menu = gtk::gio::Menu::new();
-        menu.append(Some("_Keyboard Shortcuts"), Some("app.shortcuts"));
-        menu.append(Some("_About DeskUnion"), Some("app.about"));
-        menu.append(Some("_Quit"), Some("app.quit"));
+        let prefs_section = gtk::gio::Menu::new();
+        prefs_section.append(Some("_Preferences"), Some("win.preferences"));
+        menu.append_section(None, &prefs_section);
+
+        let app_section = gtk::gio::Menu::new();
+        app_section.append(Some("_Keyboard Shortcuts"), Some("app.shortcuts"));
+        app_section.append(Some("_About DeskUnion"), Some("app.about"));
+        app_section.append(Some("_Quit"), Some("app.quit"));
+        menu.append_section(None, &app_section);
         widgets.primary_menu.set_menu_model(Some(&menu));
+
+        let prefs_action = gtk::gio::SimpleAction::new("preferences", None);
+        prefs_action.connect_activate({
+            let sender = sender.clone();
+            move |_, _| sender.input(AppMsg::OpenPreferences)
+        });
+        model.root.add_action(&prefs_action);
+        init.app
+            .set_accels_for_action("win.preferences", &["<Control>comma"]);
+
+        let close_action = gtk::gio::SimpleAction::new("close", None);
+        close_action.connect_activate({
+            let root = model.root.clone();
+            move |_, _| root.close()
+        });
+        model.root.add_action(&close_action);
+        init.app.set_accels_for_action("win.close", &["<Control>w"]);
 
         for (number, page) in (1..).zip(Page::ALL) {
             let action = gtk::gio::SimpleAction::new(&format!("nav-{}", page.name()), None);
@@ -459,9 +501,14 @@ impl SimpleComponent for AppModel {
         }
 
         let breakpoint = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse(COLLAPSE_BELOW).expect("valid breakpoint"),
+            adw::BreakpointCondition::parse(NARROW_BREAKPOINT).expect("valid breakpoint"),
         );
-        breakpoint.add_setter(&widgets.split_view, "collapsed", Some(&true.to_value()));
+        breakpoint.add_setter(&widgets.view_switcher_bar, "reveal", Some(&true.to_value()));
+        breakpoint.add_setter(
+            &widgets.header_bar,
+            "title-widget",
+            Some(&narrow_title.to_value()),
+        );
         model.root.add_breakpoint(breakpoint);
 
         model.request(FrontendRequest::EnumerateAudioDevices);
@@ -472,6 +519,7 @@ impl SimpleComponent for AppModel {
     fn post_view() {
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         crate::tray::publish(model.tray_info());
+        model.narrow_title.set_subtitle(&model.session.status());
     }
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>) {
@@ -480,6 +528,8 @@ impl SimpleComponent for AppModel {
             #[cfg(not(any(target_os = "macos", target_os = "android")))]
             AppMsg::Tray(command) => self.handle_tray_command(command),
             AppMsg::NavigateTo(page) => self.navigate(page),
+            AppMsg::OpenPreferences => self.open_preferences(),
+            AppMsg::ToggleSharing => self.set_running(!self.session.service_running()),
             AppMsg::Page(output) => self.handle_page_output(output, &sender),
             AppMsg::AddClientPairRequested(config) => {
                 self.request(FrontendRequest::CreateConfigured {
@@ -541,7 +591,6 @@ impl SimpleComponent for AppModel {
             }
             #[cfg(target_os = "macos")]
             AppMsg::MacosAccessibilityGranted => {
-                // the capture banner asks the system, not the session
                 self.connections.emit(ConnectionsMsg::Refresh);
             }
             #[cfg(target_os = "macos")]

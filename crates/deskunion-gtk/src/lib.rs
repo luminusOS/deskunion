@@ -241,7 +241,7 @@ fn setup_actions(app: &adw::Application) {
             let dialog = adw::AboutDialog::builder()
                 .application_name("DeskUnion")
                 .application_icon("org.luminusos.DeskUnion")
-                .version(option_env!("DESKUNION_APP_VERSION").unwrap_or("0.2.11"))
+                .version(option_env!("DESKUNION_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))
                 .developer_name("LuminusOS")
                 .website("https://github.com/luminusOS/deskunion")
                 .issue_url("https://github.com/luminusOS/deskunion/issues")
@@ -276,9 +276,17 @@ fn show_shortcuts_dialog(parent: Option<&gtk::Window>) {
 
     let general_group = gtk::ShortcutsGroup::builder().title("General").build();
 
+    let sc_preferences = gtk::ShortcutsShortcut::builder()
+        .title("Preferences")
+        .accelerator("<Control>comma")
+        .build();
     let sc_shortcuts = gtk::ShortcutsShortcut::builder()
         .title("Keyboard Shortcuts")
         .accelerator("<Control>question")
+        .build();
+    let sc_close = gtk::ShortcutsShortcut::builder()
+        .title("Close Window")
+        .accelerator("<Control>w")
         .build();
     let sc_quit = gtk::ShortcutsShortcut::builder()
         .title("Quit")
@@ -291,33 +299,30 @@ fn show_shortcuts_dialog(parent: Option<&gtk::Window>) {
         .accelerator("<Control><Shift><Super><Alt>")
         .build();
 
+    general_group.append(&sc_preferences);
     general_group.append(&sc_shortcuts);
     general_group.append(&sc_release);
+    general_group.append(&sc_close);
     general_group.append(&sc_quit);
 
     let nav_group = gtk::ShortcutsGroup::builder().title("Navigation").build();
 
     let sc_screens = gtk::ShortcutsShortcut::builder()
-        .title("Connections Page")
+        .title("Connections")
         .accelerator("<Control>1")
         .build();
     let sc_audio = gtk::ShortcutsShortcut::builder()
-        .title("Audio Page")
+        .title("Audio")
         .accelerator("<Control>2")
         .build();
     let sc_logs = gtk::ShortcutsShortcut::builder()
-        .title("Logs Page")
+        .title("Logs")
         .accelerator("<Control>3")
-        .build();
-    let sc_settings = gtk::ShortcutsShortcut::builder()
-        .title("Settings Page")
-        .accelerator("<Control>4")
         .build();
 
     nav_group.append(&sc_screens);
     nav_group.append(&sc_audio);
     nav_group.append(&sc_logs);
-    nav_group.append(&sc_settings);
 
     section.append(&general_group);
     section.append(&nav_group);

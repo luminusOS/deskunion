@@ -49,7 +49,7 @@ impl SimpleComponent for FingerprintDialogModel {
     view! {
         #[name(root)]
         adw::AlertDialog {
-            set_heading: Some("Add authorized device"),
+            set_heading: Some("Add Authorized Device"),
             set_body: "Enter the fingerprint shown on the other computer.",
             add_response: ("cancel", "_Cancel"),
             add_response: ("confirm", "C_onfirm"),
@@ -73,7 +73,7 @@ impl SimpleComponent for FingerprintDialogModel {
 
                     #[name(fingerprint)]
                     add = &adw::EntryRow {
-                        set_title: "SHA-256 fingerprint",
+                        set_title: "SHA-256 Fingerprint",
                         set_activates_default: true,
                         set_enable_undo: true,
                         set_text: model.prefilled_fingerprint.as_deref().unwrap_or(""),

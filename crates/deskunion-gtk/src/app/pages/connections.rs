@@ -14,7 +14,7 @@ use deskunion_ipc::{
 
 use super::PageOutput;
 use crate::app::copy;
-use crate::app::session::{Attention, ClientSummary, Session};
+use crate::app::session::{Attention, ClientEmulation, ClientSummary, Session};
 use crate::factories::{
     ClientRowInit, ClientRowInput, ClientRowModel, ClientRowOutput, IncomingDeviceRowInit,
     IncomingDeviceRowInput, IncomingDeviceRowModel, NO_HOSTNAME_TITLE, ParkedDeviceRowInit,
@@ -27,7 +27,6 @@ pub enum ConnectionsMsg {
     Frontend(Box<FrontendEvent>),
     Session(Session),
     SetMode(OperationMode),
-    ToggleSharing,
     ServerHostChanged(String),
     ServerPortChanged(u16),
     ServerConnect,
@@ -58,10 +57,12 @@ pub struct PendingTest {
 }
 
 pub struct ConnectionsPage {
-    root: adw::ToolbarView,
+    root: gtk::Box,
     session: Session,
     hostname: String,
     arrangement_expanded: bool,
+    last_server_form_pending: bool,
+    last_server_test_pending: bool,
 
     client_rows: FactoryVecDeque<ClientRowModel>,
     /// built from the events, not the rows: a row applies its messages later
@@ -126,10 +127,50 @@ impl ConnectionsPage {
 
     fn size_toggle_label(&self) -> &'static str {
         if self.arrangement_expanded {
-            "Shrink arrangement"
+            "Shrink Arrangement"
         } else {
-            "Enlarge arrangement"
+            "Enlarge Arrangement"
         }
+    }
+
+    fn sync_server_form_pending(&mut self, sender: &ComponentSender<Self>) {
+        let pending = self.server_form_pending();
+        if pending != self.last_server_form_pending {
+            self.last_server_form_pending = pending;
+            Self::output(sender, PageOutput::ServerFormPending(pending));
+        }
+        let test_pending = self.pending_test.is_some();
+        if test_pending != self.last_server_test_pending {
+            self.last_server_test_pending = test_pending;
+            Self::output(sender, PageOutput::ServerTestPending(test_pending));
+        }
+    }
+
+    fn client_status_subtitle(&self) -> String {
+        if let Some(addr) = self.session.server_connected {
+            format!("Connected to {addr}")
+        } else if self.session.reconnecting {
+            "Reconnecting…".to_string()
+        } else if self.session.client_emulation() == ClientEmulation::Restarting {
+            "Restarting input emulation…".to_string()
+        } else if let Some(retry) = self.session.server_retry {
+            let text = retry.short_text();
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => text,
+            }
+        } else if self.session.service_running() && self.session.server_configured {
+            "Connecting…".to_string()
+        } else {
+            "Stopped".to_string()
+        }
+    }
+
+    fn show_client_status_row(&self) -> bool {
+        self.mode() == OperationMode::Client
+            && self.server_hostname.is_some()
+            && !self.endpoint_edited()
     }
 
     fn mode(&self) -> OperationMode {
@@ -237,8 +278,8 @@ impl ConnectionsPage {
             Some(&copy::server_identity_changed(&expected, &got)),
         );
         dialog.set_body_use_markup(true);
-        dialog.add_response("cancel", "_Keep blocked");
-        dialog.add_response("trust", "_Trust new certificate");
+        dialog.add_response("cancel", "_Keep Blocked");
+        dialog.add_response("trust", "_Trust New Certificate");
         dialog.set_response_appearance("trust", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -484,30 +525,11 @@ impl SimpleComponent for ConnectionsPage {
 
     view! {
         #[root]
-        adw::ToolbarView {
-            add_top_bar = &adw::HeaderBar {
-                #[wrap(Some)]
-                set_title_widget = &adw::WindowTitle {
-                    set_title: crate::app::navigation::Page::Connections.title(),
-                    #[watch]
-                    set_subtitle: &model.session.status(),
-                },
-
-                #[name(service_toggle)]
-                pack_end = &gtk::Button {
-                    #[watch]
-                    set_visible: model.mode() != OperationMode::Unconfigured,
-                    #[watch]
-                    set_label: if model.session.service_running() { "Stop" } else { "Start" },
-                    #[watch]
-                    // an unsaved server form has its own primary action
-                    set_class_active: ("suggested-action", !model.session.service_running() && !model.server_form_pending()),
-                    connect_clicked => ConnectionsMsg::ToggleSharing,
-                },
-            },
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
 
             #[name(attention_banner)]
-            add_top_bar = &adw::Banner {
+            adw::Banner {
                 #[watch]
                 set_title: model.attention_title(),
                 #[watch]
@@ -518,7 +540,7 @@ impl SimpleComponent for ConnectionsPage {
             },
 
             #[name(retry_banner)]
-            add_top_bar = &adw::Banner {
+            adw::Banner {
                 #[watch]
                 set_title: model.retry_title(),
                 set_button_label: Some("Reconnect"),
@@ -527,275 +549,293 @@ impl SimpleComponent for ConnectionsPage {
                 connect_button_clicked => ConnectionsMsg::ReconnectNow,
             },
 
-            #[wrap(Some)]
-            set_content = &gtk::Box {
-                set_orientation: gtk::Orientation::Vertical,
+            adw::StatusPage {
+                set_vexpand: true,
+                #[watch]
+                set_visible: model.mode() == OperationMode::Unconfigured,
+                set_icon_name: Some("org.luminusos.DeskUnion"),
+                set_title: "Share a Keyboard and Mouse",
+                set_description: Some("Choose what this computer does"),
 
-                adw::StatusPage {
-                    set_vexpand: true,
-                    #[watch]
-                    set_visible: model.mode() == OperationMode::Unconfigured,
-                    set_icon_name: Some("org.luminusos.DeskUnion"),
-                    set_title: "Share a keyboard and mouse",
-                    set_description: Some("Choose what this computer does"),
+                #[wrap(Some)]
+                set_child = &gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 12,
+                    set_halign: gtk::Align::Center,
+
+                    gtk::Button {
+                        set_label: "Share This Keyboard and Mouse",
+                        add_css_class: "pill",
+                        add_css_class: "suggested-action",
+                        connect_clicked => ConnectionsMsg::SetMode(OperationMode::Server),
+                    },
+                    gtk::Button {
+                        set_label: "Use Another Computer's Keyboard",
+                        add_css_class: "pill",
+                        connect_clicked => ConnectionsMsg::SetMode(OperationMode::Client),
+                    },
+                },
+            },
+
+            gtk::ScrolledWindow {
+                set_vexpand: true,
+                set_hscrollbar_policy: gtk::PolicyType::Never,
+                #[watch]
+                set_visible: model.mode() != OperationMode::Unconfigured,
+                #[wrap(Some)]
+                set_child = &adw::Clamp {
+                    set_maximum_size: 760,
+                    set_tightening_threshold: 0,
+                    set_margin_top: 24,
+                    set_margin_bottom: 24,
+                    set_margin_start: 12,
+                    set_margin_end: 12,
 
                     #[wrap(Some)]
                     set_child = &gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 12,
-                        set_halign: gtk::Align::Center,
+                        set_spacing: 24,
 
-                        gtk::Button {
-                            set_label: "Share this keyboard and mouse",
-                            add_css_class: "pill",
-                            add_css_class: "suggested-action",
-                            connect_clicked => ConnectionsMsg::SetMode(OperationMode::Server),
-                        },
-                        gtk::Button {
-                            set_label: "Use another computer's keyboard",
-                            add_css_class: "pill",
-                            connect_clicked => ConnectionsMsg::SetMode(OperationMode::Client),
-                        },
-                    },
-                },
+                        adw::PreferencesGroup {
+                            set_title: "Screen Arrangement",
+                            #[watch]
+                            set_description: Some(&model.session.status()),
+                            #[watch]
+                            set_visible: model.mode() == OperationMode::Server,
 
-                gtk::ScrolledWindow {
-                    set_vexpand: true,
-                    set_hscrollbar_policy: gtk::PolicyType::Never,
-                    #[watch]
-                    set_visible: model.mode() != OperationMode::Unconfigured,
-                    #[wrap(Some)]
-                    set_child = &adw::Clamp {
-                        set_maximum_size: 760,
-                        set_tightening_threshold: 0,
-                        set_margin_top: 24,
-                        set_margin_bottom: 24,
-                        set_margin_start: 12,
-                        set_margin_end: 12,
+                            #[wrap(Some)]
+                            set_header_suffix = &gtk::Box {
+                                set_spacing: 6,
 
-                        #[wrap(Some)]
-                        set_child = &gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 24,
-
-                            adw::PreferencesGroup {
-                                set_title: "Screen arrangement",
-                                #[watch]
-                                set_visible: model.mode() == OperationMode::Server,
-
-                                #[wrap(Some)]
-                                set_header_suffix = &gtk::Box {
-                                    set_spacing: 6,
-
-                                    gtk::Button {
-                                        add_css_class: "flat",
-                                        #[watch]
-                                        set_icon_name: if model.arrangement_expanded { "view-restore-symbolic" } else { "view-fullscreen-symbolic" },
-                                        #[watch]
-                                        set_tooltip_text: Some(model.size_toggle_label()),
-                                        #[watch]
-                                        update_property: &[gtk::accessible::Property::Label(model.size_toggle_label())],
-                                        connect_clicked => ConnectionsMsg::ToggleArrangementSize,
-                                    },
-
-                                    gtk::Button {
-                                        add_css_class: "flat",
-                                        set_icon_name: "list-add-symbolic",
-                                        set_tooltip_text: Some("Add client"),
-                                        update_property: &[gtk::accessible::Property::Label("Add client")],
-                                        connect_clicked => ConnectionsMsg::AddClient,
-                                    },
-                                },
-
-                                gtk::Box {
-                                    set_orientation: gtk::Orientation::Vertical,
-                                    set_overflow: gtk::Overflow::Hidden,
-                                    add_css_class: "card",
-                                    add_css_class: "arrangement-card",
-
-                                    #[name(screen_arrangement)]
-                                    ScreenArrangement {
-                                        #[watch]
-                                        set_height_request: if model.arrangement_expanded { 320 } else { 190 },
-                                        set_vexpand: false,
-                                        set_margin_all: 12,
-                                        set_host_label: &model.hostname,
-                                        set_host_caption: "This computer",
-                                        #[watch]
-                                        set_items: model.screen_items(),
-                                    },
-
-                                    gtk::Separator {
-                                        #[watch]
-                                        set_visible: !model.client_rows.is_empty(),
-                                    },
-
-                                    #[local_ref]
-                                    client_list -> gtk::ListBox {
-                                        set_selection_mode: gtk::SelectionMode::None,
-                                    },
-                                },
-                            },
-
-                            #[name(connect_hint)]
-                            adw::PreferencesGroup {
-                                set_title: "Connect a client",
-                                set_description: Some("On the other computer, choose Client and enter this address"),
-                                #[watch]
-                                set_visible: model.show_connect_hint(),
-
-                                adw::ActionRow {
-                                    set_title: &model.hostname,
-                                    set_use_markup: false,
+                                gtk::Button {
+                                    add_css_class: "flat",
                                     #[watch]
-                                    set_subtitle: &format!("Port {}", model.session.port),
-                                    add_prefix = &gtk::Image {
-                                        set_icon_name: Some("computer-symbolic"),
-                                    },
+                                    set_icon_name: if model.arrangement_expanded { "view-restore-symbolic" } else { "view-fullscreen-symbolic" },
+                                    #[watch]
+                                    set_tooltip_text: Some(model.size_toggle_label()),
+                                    #[watch]
+                                    update_property: &[gtk::accessible::Property::Label(model.size_toggle_label())],
+                                    connect_clicked => ConnectionsMsg::ToggleArrangementSize,
                                 },
-                            },
 
-                            adw::PreferencesGroup {
-                                set_title: "Waiting for a position",
-                                #[watch]
-                                set_visible: model.mode() == OperationMode::Server && !model.parked_device_rows.is_empty(),
-                                #[local_ref]
-                                parked_device_list -> gtk::ListBox {
-                                    set_selection_mode: gtk::SelectionMode::None,
-                                    add_css_class: "boxed-list",
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_icon_name: "list-add-symbolic",
+                                    set_tooltip_text: Some("Add Client"),
+                                    update_property: &[gtk::accessible::Property::Label("Add Client")],
+                                    connect_clicked => ConnectionsMsg::AddClient,
                                 },
                             },
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 12,
+                                set_overflow: gtk::Overflow::Hidden,
+                                add_css_class: "card",
+                                add_css_class: "arrangement-card",
+
+                                #[name(screen_arrangement)]
+                                ScreenArrangement {
+                                    #[watch]
+                                    set_height_request: if model.arrangement_expanded { 320 } else { 190 },
+                                    set_vexpand: false,
+                                    set_margin_all: 12,
+                                    set_host_label: &model.hostname,
+                                    set_host_caption: "This computer",
+                                    #[watch]
+                                    set_items: model.screen_items(),
+                                },
+
+                                gtk::Separator {
+                                    #[watch]
+                                    set_visible: !model.client_rows.is_empty(),
+                                },
+
+                                #[local_ref]
+                                client_list -> gtk::ListBox {
+                                    set_selection_mode: gtk::SelectionMode::None,
+                                },
+                            },
+                        },
+
+                        #[name(connect_hint)]
+                        adw::PreferencesGroup {
+                            set_title: "Connect a Client",
+                            set_description: Some("On the other computer, choose Client and enter this address"),
+                            #[watch]
+                            set_visible: model.show_connect_hint(),
+
+                            adw::ActionRow {
+                                set_title: &model.hostname,
+                                set_use_markup: false,
                                 #[watch]
-                                set_visible: model.mode() == OperationMode::Client,
+                                set_subtitle: &format!("Port {}", model.session.port),
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("computer-symbolic"),
+                                },
+                            },
+                        },
 
-                                adw::PreferencesGroup {
-                                    set_title: "Server",
+                        adw::PreferencesGroup {
+                            set_title: "Waiting for a Position",
+                            #[watch]
+                            set_visible: model.mode() == OperationMode::Server && !model.parked_device_rows.is_empty(),
+                            #[local_ref]
+                            parked_device_list -> gtk::ListBox {
+                                set_selection_mode: gtk::SelectionMode::None,
+                                add_css_class: "boxed-list",
+                            },
+                        },
 
-                                    #[name(server_host_entry)]
-                                    adw::EntryRow {
-                                        set_title: "Hostname or IP address",
-                                        set_enable_undo: true,
-                                        #[watch]
-                                        set_sensitive: model.pending_test.is_none(),
-                                        connect_entry_activated => ConnectionsMsg::ServerConnect,
-                                        connect_changed[sender] => move |entry| {
-                                            sender.input(ConnectionsMsg::ServerHostChanged(entry.text().to_string()));
-                                        },
-                                    },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
+                            #[watch]
+                            set_visible: model.mode() == OperationMode::Client,
 
-                                    #[name(server_port_spin)]
-                                    adw::SpinRow {
-                                        set_title: "Port",
-                                        set_adjustment: Some(&gtk::Adjustment::new(
-                                            DEFAULT_PORT as f64,
-                                            1.0,
-                                            u16::MAX as f64,
-                                            1.0,
-                                            100.0,
-                                            0.0,
-                                        )),
-                                        set_numeric: true,
-                                        #[watch]
-                                        set_sensitive: model.pending_test.is_none(),
-                                        connect_value_notify[sender] => move |row| {
-                                            sender.input(ConnectionsMsg::ServerPortChanged(row.value() as u16));
-                                        },
-                                    },
+                            adw::PreferencesGroup {
+                                set_title: "Server",
 
-                                    #[name(connection_error_row)]
-                                    adw::ActionRow {
-                                        set_title: "Connection failed",
-                                        set_use_markup: false,
-                                        set_subtitle_lines: 0,
-                                        add_css_class: "error",
-                                        add_prefix = &gtk::Image {
-                                            set_icon_name: Some("dialog-warning-symbolic"),
-                                        },
-                                        #[watch]
-                                        set_visible: model.connection_error.is_some(),
-                                        #[watch]
-                                        set_subtitle: model.connection_error.as_deref().unwrap_or(""),
-                                    },
+                                #[name(client_status_row)]
+                                adw::ActionRow {
+                                    set_title: "Connection Status",
+                                    set_use_markup: false,
+                                    #[watch]
+                                    set_visible: model.show_client_status_row(),
+                                    #[watch]
+                                    set_subtitle: &model.client_status_subtitle(),
 
-                                    #[name(fingerprint_mismatch_row)]
-                                    adw::ActionRow {
-                                        set_title: copy::SERVER_IDENTITY_CHANGED,
-                                        set_subtitle: copy::SERVER_IDENTITY_BLOCKED,
-                                        set_subtitle_lines: 0,
-                                        add_css_class: "error",
-                                        add_prefix = &gtk::Image {
-                                            set_icon_name: Some("dialog-warning-symbolic"),
-                                        },
+                                    #[name(reconnect_button)]
+                                    add_suffix = &gtk::Button {
+                                        set_label: "Reconnect",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Reconnect to Server Now"),
                                         #[watch]
-                                        set_visible: model.fingerprint_mismatch.is_some(),
-
-                                        add_suffix = &gtk::Button {
-                                            set_label: "Review…",
-                                            set_valign: gtk::Align::Center,
-                                            connect_clicked => ConnectionsMsg::ReviewServerFingerprint,
-                                        },
-                                    },
-
-                                    #[name(server_fingerprint_row)]
-                                    adw::ActionRow {
-                                        set_title: "Server certificate",
-                                        set_use_markup: false,
-                                        set_subtitle_lines: 0,
-                                        add_css_class: "property",
-                                        add_css_class: "fingerprint",
+                                        set_visible: !model.show_retry_banner(),
                                         #[watch]
-                                        set_visible: model.server_fingerprint.is_some(),
-                                        #[watch]
-                                        set_subtitle: model.server_fingerprint.as_deref().unwrap_or(""),
+                                        set_sensitive: model.session.emulation_active && !model.session.reconnecting,
+                                        connect_clicked => ConnectionsMsg::ReconnectNow,
                                     },
                                 },
 
-                                #[name(server_connect_button)]
-                                gtk::Button {
-                                    set_halign: gtk::Align::Center,
-                                    // Start/Stop runs a saved server; this saves another
+                                #[name(server_host_entry)]
+                                adw::EntryRow {
+                                    set_title: "Hostname or IP Address",
+                                    set_enable_undo: true,
                                     #[watch]
-                                    set_visible: model.endpoint_edited(),
-                                    add_css_class: "pill",
-                                    add_css_class: "suggested-action",
-                                    #[watch]
-                                    set_sensitive: model.pending_test.is_none() && !model.server_host_draft.trim().is_empty(),
-                                    connect_clicked => ConnectionsMsg::ServerConnect,
-
-                                    #[wrap(Some)]
-                                    set_child = &gtk::Box {
-                                        set_spacing: 8,
-                                        set_halign: gtk::Align::Center,
-
-                                        #[name(server_connect_spinner)]
-                                        gtk::Spinner {
-                                            #[watch]
-                                            set_spinning: model.pending_test.is_some(),
-                                            #[watch]
-                                            set_visible: model.pending_test.is_some(),
-                                        },
-
-                                        gtk::Label {
-                                            #[watch]
-                                            set_label: if model.pending_test.is_some() { "Checking…" } else { "Connect" },
-                                        },
+                                    set_sensitive: model.pending_test.is_none(),
+                                    connect_entry_activated => ConnectionsMsg::ServerConnect,
+                                    connect_changed[sender] => move |entry| {
+                                        sender.input(ConnectionsMsg::ServerHostChanged(entry.text().to_string()));
                                     },
+                                },
+
+                                #[name(server_port_spin)]
+                                adw::SpinRow {
+                                    set_title: "Port",
+                                    set_adjustment: Some(&gtk::Adjustment::new(
+                                        DEFAULT_PORT as f64,
+                                        1.0,
+                                        u16::MAX as f64,
+                                        1.0,
+                                        100.0,
+                                        0.0,
+                                    )),
+                                    set_numeric: true,
+                                    #[watch]
+                                    set_sensitive: model.pending_test.is_none(),
+                                    connect_value_notify[sender] => move |row| {
+                                        sender.input(ConnectionsMsg::ServerPortChanged(row.value() as u16));
+                                    },
+                                },
+
+                                #[name(connection_error_row)]
+                                adw::ActionRow {
+                                    set_title: "Connection Failed",
+                                    set_use_markup: false,
+                                    set_subtitle_lines: 0,
+                                    add_css_class: "error",
+                                    add_prefix = &gtk::Image {
+                                        set_icon_name: Some("dialog-warning-symbolic"),
+                                    },
+                                    #[watch]
+                                    set_visible: model.connection_error.is_some(),
+                                    #[watch]
+                                    set_subtitle: model.connection_error.as_deref().unwrap_or(""),
+                                },
+
+                                #[name(fingerprint_mismatch_row)]
+                                adw::ActionRow {
+                                    set_title: copy::SERVER_IDENTITY_CHANGED,
+                                    set_subtitle: copy::SERVER_IDENTITY_BLOCKED,
+                                    set_subtitle_lines: 0,
+                                    add_css_class: "error",
+                                    add_prefix = &gtk::Image {
+                                        set_icon_name: Some("dialog-warning-symbolic"),
+                                    },
+                                    #[watch]
+                                    set_visible: model.fingerprint_mismatch.is_some(),
+
+                                    add_suffix = &gtk::Button {
+                                        set_label: "Review…",
+                                        set_valign: gtk::Align::Center,
+                                        connect_clicked => ConnectionsMsg::ReviewServerFingerprint,
+                                    },
+                                },
+
+                                #[name(server_fingerprint_row)]
+                                adw::ActionRow {
+                                    set_title: "Server Certificate",
+                                    set_use_markup: false,
+                                    set_subtitle_lines: 0,
+                                    add_css_class: "property",
+                                    add_css_class: "fingerprint",
+                                    #[watch]
+                                    set_visible: model.server_fingerprint.is_some(),
+                                    #[watch]
+                                    set_subtitle: model.server_fingerprint.as_deref().unwrap_or(""),
                                 },
                             },
 
-                            adw::PreferencesGroup {
-                                set_title: "Controlling this computer",
+                            #[name(server_connect_button)]
+                            gtk::Button {
+                                set_halign: gtk::Align::Center,
                                 #[watch]
-                                set_visible: model.mode() == OperationMode::Client,
-                                #[local_ref]
-                                incoming_device_list -> gtk::ListBox {
-                                    set_selection_mode: gtk::SelectionMode::None,
-                                    add_css_class: "boxed-list",
+                                set_visible: model.endpoint_edited(),
+                                add_css_class: "pill",
+                                add_css_class: "suggested-action",
+                                #[watch]
+                                set_sensitive: model.pending_test.is_none() && !model.server_host_draft.trim().is_empty(),
+                                connect_clicked => ConnectionsMsg::ServerConnect,
+
+                                #[wrap(Some)]
+                                set_child = &gtk::Box {
+                                    set_spacing: 8,
+                                    set_halign: gtk::Align::Center,
+
+                                    #[name(server_connect_spinner)]
+                                    gtk::Spinner {
+                                        #[watch]
+                                        set_spinning: model.pending_test.is_some(),
+                                        #[watch]
+                                        set_visible: model.pending_test.is_some(),
+                                    },
+
+                                    gtk::Label {
+                                        #[watch]
+                                        set_label: if model.pending_test.is_some() { "Checking…" } else { "Connect" },
+                                    },
                                 },
+                            },
+                        },
+
+                        adw::PreferencesGroup {
+                            set_title: "Controlling This Computer",
+                            #[watch]
+                            set_visible: model.mode() == OperationMode::Client,
+                            #[local_ref]
+                            incoming_device_list -> gtk::ListBox {
+                                set_selection_mode: gtk::SelectionMode::None,
+                                add_css_class: "boxed-list",
                             },
                         },
                     },
@@ -834,6 +874,8 @@ impl SimpleComponent for ConnectionsPage {
             session: Session::default(),
             hostname: init.hostname,
             arrangement_expanded: false,
+            last_server_form_pending: false,
+            last_server_test_pending: false,
             client_rows,
             clients: Vec::new(),
             incoming_device_rows,
@@ -878,7 +920,6 @@ impl SimpleComponent for ConnectionsPage {
             ConnectionsMsg::Frontend(event) => self.handle_frontend_event(*event, &sender),
             ConnectionsMsg::Session(session) => self.set_session(session),
             ConnectionsMsg::SetMode(mode) => Self::output(&sender, PageOutput::SetMode(mode)),
-            ConnectionsMsg::ToggleSharing => Self::output(&sender, PageOutput::ToggleSharing),
             ConnectionsMsg::ServerHostChanged(text) => {
                 self.server_host_draft = text;
                 self.connection_error = None;
@@ -956,7 +997,7 @@ impl SimpleComponent for ConnectionsPage {
                 }
                 None => {}
             },
-            ConnectionsMsg::ReconnectNow => Self::request(&sender, FrontendRequest::ReconnectNow),
+            ConnectionsMsg::ReconnectNow => Self::output(&sender, PageOutput::ReconnectNow),
             ConnectionsMsg::ClientRow(output) => self.handle_client_row_output(output, &sender),
             ConnectionsMsg::ParkedDeviceRow(ParkedDeviceRowOutput::Assign(index)) => {
                 let current = index.current_index();
@@ -975,5 +1016,6 @@ impl SimpleComponent for ConnectionsPage {
                 }
             }
         }
+        self.sync_server_form_pending(&sender);
     }
 }

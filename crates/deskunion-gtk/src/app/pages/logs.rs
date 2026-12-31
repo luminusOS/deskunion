@@ -6,7 +6,7 @@ use deskunion_ipc::FrontendEvent;
 use super::PageOutput;
 use super::log_state::{LogCategory, LogState};
 
-/// A label that gives up its tail before it widens the header bar: at large
+/// A label that gives up its tail before it widens the Logs toolbar: at large
 /// text sizes the default factory pushes the window past its minimum width.
 fn ellipsizing_factory() -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
@@ -60,15 +60,20 @@ impl SimpleComponent for LogsPage {
     type Output = PageOutput;
 
     view! {
-        adw::ToolbarView {
-            add_top_bar = &adw::HeaderBar {
-                // the filter names the page, so it replaces the title
-                #[wrap(Some)]
-                set_title_widget = &gtk::DropDown {
-                    set_model: Some(&gtk::StringList::new(&["All events", "Connections", "Audio", "Errors"])),
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+
+            gtk::Box {
+                add_css_class: "toolbar",
+                set_spacing: 6,
+
+                gtk::DropDown {
+                    set_hexpand: true,
+                    set_halign: gtk::Align::Start,
+                    set_model: Some(&gtk::StringList::new(&["All Events", "Connections", "Audio", "Errors"])),
                     set_factory: Some(&ellipsizing_factory()),
-                    set_tooltip_text: Some("Filter events"),
-                    update_property: &[gtk::accessible::Property::Label("Filter events")],
+                    set_tooltip_text: Some("Filter Events"),
+                    update_property: &[gtk::accessible::Property::Label("Filter Events")],
                     connect_selected_notify[sender] => move |dropdown| {
                         let filter = match dropdown.selected() {
                             1 => Some(LogCategory::Connections),
@@ -79,26 +84,33 @@ impl SimpleComponent for LogsPage {
                         sender.input(LogsMsg::FilterChanged(filter));
                     },
                 },
-                pack_end = &gtk::Button {
-                    set_icon_name: "user-trash-symbolic",
-                    set_tooltip_text: Some("Clear"),
-                    update_property: &[gtk::accessible::Property::Label("Clear")],
-                    #[watch]
-                    set_sensitive: model.log.has_visible(),
-                    connect_clicked => LogsMsg::Clear,
-                },
-                pack_end = &gtk::Button {
+
+                gtk::Button {
+                    add_css_class: "flat",
                     set_icon_name: "edit-copy-symbolic",
-                    set_tooltip_text: Some("Copy"),
-                    update_property: &[gtk::accessible::Property::Label("Copy")],
+                    set_tooltip_text: Some("Copy Logs"),
+                    update_property: &[gtk::accessible::Property::Label("Copy Logs")],
                     #[watch]
                     set_sensitive: model.log.has_visible(),
                     connect_clicked => LogsMsg::Copy,
                 },
+
+                gtk::Button {
+                    add_css_class: "flat",
+                    set_icon_name: "user-trash-symbolic",
+                    set_tooltip_text: Some("Clear Logs"),
+                    update_property: &[gtk::accessible::Property::Label("Clear Logs")],
+                    #[watch]
+                    set_sensitive: model.log.has_visible(),
+                    connect_clicked => LogsMsg::Clear,
+                },
             },
 
-            #[wrap(Some)]
-            set_content = &gtk::Overlay {
+            gtk::Separator {},
+
+            gtk::Overlay {
+                set_vexpand: true,
+
                 gtk::ScrolledWindow {
                     set_hscrollbar_policy: gtk::PolicyType::Never,
                     set_child: Some(&list_box),
@@ -106,7 +118,7 @@ impl SimpleComponent for LogsPage {
 
                 add_overlay = &adw::StatusPage {
                     set_icon_name: Some("view-list-symbolic"),
-                    set_title: "No events",
+                    set_title: "No Events",
                     #[watch]
                     set_visible: !model.log.has_visible(),
                 },

@@ -20,10 +20,14 @@ pub enum PageOutput {
     /// stays until dismissed
     Error(String),
     SetMode(OperationMode),
-    /// Start or Stop, depending on whether sharing runs
-    ToggleSharing,
     /// the user verified a server: save it and start sharing
     StartSharing,
+    /// user explicitly clicked Reconnect
+    ReconnectNow,
+    /// whether the Connections page's unsaved server form currently owns the primary suggested action
+    ServerFormPending(bool),
+    /// whether a server connection test is currently in flight
+    ServerTestPending(bool),
     OpenFingerprintDialog(Option<String>),
     AddClient,
     Clients(Vec<ClientSummary>),

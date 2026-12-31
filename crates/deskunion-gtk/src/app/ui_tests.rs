@@ -137,7 +137,7 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     )));
     settle();
     capture(window, "first-run-after");
-    // the role is chosen on the first-run page, not in Settings
+    // Preferences live in an AdwPreferencesDialog, not mapped on first run.
     assert!(!controller.model().settings.widgets().mode_row.is_mapped());
 
     let mut buffer = [0; 4096];
@@ -148,18 +148,9 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
         "first run must not choose a role: {requests}"
     );
 
-    // the sidebar only navigates: no role switch or status line next to it
-    let sidebar = controller.widgets().split_view.sidebar().unwrap();
-    assert!(
-        descendants(sidebar.upcast_ref())
-            .iter()
-            .all(|widget| !widget.is::<gtk::ToggleButton>()
-                || widget.is::<gtk::MenuButton>()
-                || widget
-                    .parent()
-                    .is_some_and(|parent| parent.is::<gtk::MenuButton>())),
-        "the sidebar must not hold the role switch"
-    );
+    // Wide window uses AdwViewSwitcher in the header bar, not the bottom bar.
+    assert!(!controller.widgets().view_switcher_bar.reveals());
+    assert_eq!(controller.model().active_page(), Page::Connections);
 
     controller.emit(AppMsg::Frontend(FrontendEvent::ConnectionAttempt {
         fingerprint: fingerprint.clone(),
@@ -272,6 +263,10 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
         .unwrap();
     assert!(!connections.is_sensitive());
     assert!(!host_entry.is_sensitive());
+    assert!(
+        !controller.widgets().service_toggle.is_sensitive(),
+        "Start/Stop must be disabled while a server connection test is in flight"
+    );
     let spinner = controller
         .model()
         .connections
@@ -373,10 +368,72 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     }));
     settle();
     assert!(!connections.is_visible(), "Start/Stop runs a saved server");
+    // Direct Reconnect button in Client mode updates status immediately and sends ReconnectNow.
+    controller.emit(AppMsg::Frontend(FrontendEvent::EmulationStatus(
+        Status::Enabled,
+    )));
+    controller.emit(AppMsg::Frontend(FrontendEvent::DeviceConnected {
+        addr: "192.0.2.1:4242".parse().unwrap(),
+        fingerprint: "aa:".repeat(31) + "aa",
+    }));
+    settle();
+    let status_row = controller
+        .model()
+        .connections
+        .widgets()
+        .client_status_row
+        .clone();
+    let reconnect_btn = controller
+        .model()
+        .connections
+        .widgets()
+        .reconnect_button
+        .clone();
+    assert!(status_row.is_visible());
+    assert_eq!(
+        status_row.subtitle().as_deref(),
+        Some("Connected to 192.0.2.1:4242")
+    );
+    assert!(reconnect_btn.is_sensitive());
+    drain(&mut connection);
+    reconnect_btn.emit_clicked();
+    settle();
+    assert!(controller.model().session.reconnecting);
+    assert!(!reconnect_btn.is_sensitive());
+    assert_eq!(status_row.subtitle().as_deref(), Some("Reconnecting…"));
+    assert_eq!(
+        controller.model().session.status(),
+        "Client · reconnecting…"
+    );
+    let requests = drain(&mut connection);
+    assert!(requests.contains("ReconnectNow"), "{requests}");
+
+    // Stopping a saved client gives Start the single suggested-action, and
+    // editing the server form hands suggested-action back to Connect.
+    controller.emit(AppMsg::Tray(crate::tray::TrayCommand::SetRunning(false)));
+    controller.emit(AppMsg::Frontend(FrontendEvent::EmulationStatus(
+        Status::Disabled,
+    )));
+    settle();
+    assert!(!controller.model().session.wanted_running);
+    assert!(!controller.model().session.reconnecting);
+    assert!(
+        controller
+            .widgets()
+            .service_toggle
+            .has_css_class("suggested-action")
+    );
+
     // a resync of the same endpoint keeps what the user is typing
     host_entry.set_text("laptop.local");
     settle();
     assert!(connections.is_visible());
+    assert!(
+        !controller
+            .widgets()
+            .service_toggle
+            .has_css_class("suggested-action")
+    );
     controller.emit(AppMsg::Frontend(FrontendEvent::ServerEndpoint {
         hostname: Some("workstation.local".to_owned()),
         ips: Vec::new(),
@@ -388,55 +445,39 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     settle();
     assert!(!controller.model().session.wanted_running);
 
-    // narrow: the sidebar fills the window and a page opens over it
-    let split_view = controller.widgets().split_view.clone();
-    window.set_default_size(600, 750);
+    // Narrow breakpoint (< 600sp) reveals the bottom ViewSwitcherBar and swaps header to WindowTitle
+    // with the live session status already populated.
+    let switcher_bar = controller.widgets().view_switcher_bar.clone();
+    window.set_default_size(560, 750);
     settle();
     assert!(
-        window.width() <= 600,
+        window.width() <= 560,
         "window did not shrink: {}",
         window.width()
     );
-    assert!(split_view.is_collapsed());
     assert!(
-        !split_view.shows_content(),
-        "a collapsed window starts on the sidebar"
+        switcher_bar.reveals(),
+        "narrow window must reveal the bottom view switcher bar"
     );
-    // the collapse animates; wait for the sidebar to settle
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while sidebar.width() != window.width() && Instant::now() < deadline {
-        settle();
-    }
+    let narrow_title = controller
+        .widgets()
+        .header_bar
+        .title_widget()
+        .and_downcast::<adw::WindowTitle>()
+        .expect("narrow header bar must display AdwWindowTitle");
     assert_eq!(
-        sidebar.width(),
-        window.width(),
-        "the sidebar fills the window"
+        narrow_title.subtitle().as_str(),
+        controller.model().session.status(),
+        "narrow header subtitle must stay synchronized across breakpoint transitions"
     );
-    capture(window, "sidebar-narrow-dark");
-    let nav = controller.widgets().nav_list.clone();
-    let settings_row = nav.row_at_index(Page::Settings.index()).unwrap();
-    nav.select_row(Some(&settings_row));
-    nav.emit_by_name::<()>("row-activated", &[&settings_row]);
-    settle();
-    assert_eq!(controller.model().page.get(), Page::Settings);
-    assert!(split_view.shows_content());
-    assert_eq!(split_view.content().unwrap().title(), "Settings");
-    assert!(window.child_focus(gtk::DirectionType::TabForward));
-    // the header bar's back button returns to the sidebar
-    let settings_page = controller.model().settings.widget().clone();
-    assert!(
-        settings_page
-            .activate_action("navigation.pop", None)
-            .is_ok()
-    );
-    settle();
-    assert!(!split_view.shows_content());
-    nav.emit_by_name::<()>("row-activated", &[&settings_row]);
-    settle();
-    assert!(split_view.shows_content());
 
+    // Preferences open as an AdwPreferencesDialog (Ctrl+,) and handle port + clipboard settings.
     controller.emit(AppMsg::Page(PageOutput::SetMode(OperationMode::Server)));
+    controller.emit(AppMsg::OpenPreferences);
     settle();
+    let prefs_dialog = window
+        .visible_dialog()
+        .expect("Preferences dialog should be visible");
     let port_row = controller.model().settings.widgets().port_row.clone();
     assert!(port_row.is_mapped());
     drain(&mut connection);
@@ -464,7 +505,6 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     assert!(port_row.tooltip_text().is_some());
     assert_eq!(controller.model().settings.model().port(), 4243);
     capture(window, "settings-invalid-port");
-    // Escape drops the edit
     port_row.set_text("5000");
     settle();
     controller
@@ -474,6 +514,36 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     settle();
     assert_eq!(port_row.text(), "4243");
     assert!(!controller.model().settings.model().port_invalid());
+
+    controller.emit(AppMsg::Frontend(FrontendEvent::ClipboardStatus {
+        enabled: true,
+        restart_required: true,
+    }));
+    settle();
+    assert_eq!(
+        controller.model().settings.model().clipboard(),
+        (true, true)
+    );
+
+    // Closing Preferences with an unapplied/invalid port edit resets it cleanly on re-open.
+    port_row.set_text("99999");
+    settle();
+    port_row.emit_by_name::<()>("apply", &[]);
+    settle();
+    assert!(controller.model().settings.model().port_invalid());
+    assert!(prefs_dialog.close());
+    settle();
+    assert!(window.visible_dialog().is_none());
+    controller.emit(AppMsg::OpenPreferences);
+    settle();
+    let reopened = window
+        .visible_dialog()
+        .expect("Preferences dialog must re-present cleanly after close()");
+    assert_eq!(port_row.text(), "4243");
+    assert!(!controller.model().settings.model().port_invalid());
+    reopened.force_close();
+    settle();
+    assert!(window.visible_dialog().is_none());
 
     window.set_default_size(360, 750);
     settle();
@@ -485,38 +555,22 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     let styles = adw::StyleManager::default();
     styles.set_color_scheme(adw::ColorScheme::ForceLight);
     settle();
-    capture(window, "settings-narrow-light");
+    capture(window, "connections-narrow-light");
     styles.set_color_scheme(adw::ColorScheme::ForceDark);
     settle();
-    for page in [Page::Audio, Page::Logs, Page::Settings, Page::Connections] {
-        let row = nav.row_at_index(page.index()).unwrap();
-        nav.emit_by_name::<()>("row-activated", &[&row]);
+    for page in [Page::Audio, Page::Logs, Page::Connections] {
+        controller.emit(AppMsg::NavigateTo(page));
         settle();
-        assert_eq!(controller.model().page.get(), page);
-        assert!(split_view.shows_content());
+        assert_eq!(controller.model().active_page(), page);
         assert!(
             fits(window, &controller.widgets().toast_overlay),
             "{} must fit a narrow window",
             page.name()
         );
-        if page == Page::Settings {
-            controller.emit(AppMsg::Frontend(FrontendEvent::ClipboardStatus {
-                enabled: true,
-                restart_required: true,
-            }));
-            settle();
-            assert_eq!(
-                controller.model().settings.model().clipboard(),
-                (true, true)
-            );
-        }
         capture(window, &format!("{}-narrow-dark", page.name()));
     }
 
-    nav.emit_by_name::<()>(
-        "row-activated",
-        &[&nav.row_at_index(Page::Logs.index()).unwrap()],
-    );
+    controller.emit(AppMsg::NavigateTo(Page::Logs));
     settle();
     assert!(controller.model().logs.model().has_visible_entries());
     let settings = gtk::Settings::default().unwrap();
@@ -533,23 +587,12 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     );
     capture(window, "logs-large-text-dark");
     settings.set_gtk_font_name(font.as_deref());
-    nav.emit_by_name::<()>(
-        "row-activated",
-        &[&nav.row_at_index(Page::Connections.index()).unwrap()],
-    );
+    controller.emit(AppMsg::NavigateTo(Page::Connections));
     settle();
-    // focus restoration alone must not activate another destination
-    nav.select_row(nav.row_at_index(Page::Audio.index()).as_ref());
-    settle();
-    assert_eq!(controller.model().page.get(), Page::Connections);
-    assert_eq!(
-        nav.selected_row().unwrap().index(),
-        Page::Connections.index()
-    );
 
     window.set_default_size(1100, 750);
     settle();
-    assert!(!split_view.is_collapsed());
+    assert!(!switcher_bar.reveals());
     controller.emit(AppMsg::Page(PageOutput::SetMode(OperationMode::Server)));
     settle();
     let arrangement = controller
@@ -606,12 +649,7 @@ fn sharing_workflow_preserves_intent_feedback_and_navigation() {
     capture(window, "screens-server-large-text-dark");
     settings.set_gtk_font_name(font.as_deref());
     settle();
-    let service_toggle = controller
-        .model()
-        .connections
-        .widgets()
-        .service_toggle
-        .clone();
+    let service_toggle = controller.widgets().service_toggle.clone();
     assert_eq!(controller.model().session.status(), "Server · stopped");
     assert!(service_toggle.has_css_class("suggested-action"));
     controller.emit(AppMsg::Frontend(FrontendEvent::CaptureStatus(

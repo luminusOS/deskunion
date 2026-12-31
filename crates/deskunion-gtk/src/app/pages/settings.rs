@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use adw::prelude::*;
 use gtk::glib;
 use relm4::factory::FactoryVecDeque;
@@ -21,8 +24,6 @@ pub(crate) fn parse_listening_port(text: &str) -> Option<u16> {
 
 const PORT_RANGE: &str = "Enter a port between 1 and 65535";
 
-/// The role row offers only the two roles; an unconfigured computer
-/// chooses one on the first-run page and does not show the row.
 pub(crate) fn operation_mode_index(mode: OperationMode) -> u32 {
     match mode {
         OperationMode::Client => 1,
@@ -56,11 +57,13 @@ pub struct SettingsInit {
     pub hostname: String,
 }
 
+/// Application preferences presented as a native `AdwPreferencesDialog` (`Ctrl+,`).
 pub struct SettingsPage {
+    root: adw::PreferencesDialog,
     mode: OperationMode,
     hostname: String,
     port: u16,
-    /// why the port row is marked as an error
+    confirmed_port: Rc<Cell<u16>>,
     port_error: Option<String>,
     port_row: adw::EntryRow,
     fingerprint: String,
@@ -86,27 +89,40 @@ impl SettingsPage {
     }
 
     fn reset_port_row(&self) {
-        // a programmatic change is not an edit: keep the apply button hidden
         self.port_row.set_show_apply_button(false);
         self.port_row.set_text(&self.port.to_string());
         self.port_row.set_show_apply_button(true);
     }
 
-    fn copy(sender: &ComponentSender<Self>, text: &str) {
+    fn toast(&self, text: &str) {
+        self.root.add_toast(adw::Toast::new(text));
+    }
+
+    fn copy(&self, text: &str) {
         if let Some(display) = gtk::gdk::Display::default() {
             display.clipboard().set_text(text);
-            let _ = sender.output(PageOutput::Toast("Copied".to_string()));
+            self.toast("Copied");
         }
+    }
+
+    fn show_error_toast(&self, text: &str) {
+        let toast = adw::Toast::builder().title(text).timeout(0).build();
+        self.root.add_toast(toast);
     }
 
     fn handle_frontend_event(&mut self, event: FrontendEvent, sender: &ComponentSender<Self>) {
         match event {
             FrontendEvent::PortChanged(port, error) => {
                 self.port = port;
+                self.confirmed_port.set(port);
                 self.port_error = error.clone();
                 match error {
                     Some(error) => {
-                        let _ = sender.output(PageOutput::Error(error));
+                        if self.root.is_mapped() {
+                            self.show_error_toast(&error);
+                        } else {
+                            let _ = sender.output(PageOutput::Error(error));
+                        }
                     }
                     None => self.reset_port_row(),
                 }
@@ -138,13 +154,16 @@ impl SimpleComponent for SettingsPage {
     type Output = PageOutput;
 
     view! {
-        adw::ToolbarView {
-            add_top_bar = &adw::HeaderBar {},
+        #[root]
+        adw::PreferencesDialog {
+            set_title: "Preferences",
+            set_search_enabled: false,
 
-            #[wrap(Some)]
-            set_content = &adw::PreferencesPage {
+            add = &adw::PreferencesPage {
+                set_title: "General",
+                set_icon_name: Some("preferences-system-symbolic"),
+
                 adw::PreferencesGroup {
-                    // choosing a role happens on the first-run page
                     #[watch]
                     set_visible: model.mode != OperationMode::Unconfigured,
 
@@ -162,7 +181,7 @@ impl SimpleComponent for SettingsPage {
                 },
 
                 adw::PreferencesGroup {
-                    set_title: "This computer",
+                    set_title: "This Computer",
 
                     adw::ActionRow {
                         set_title: "Hostname",
@@ -173,15 +192,15 @@ impl SimpleComponent for SettingsPage {
                             set_valign: gtk::Align::Center,
                             set_icon_name: "edit-copy-symbolic",
                             add_css_class: "flat",
-                            set_tooltip_text: Some("Copy hostname"),
-                            update_property: &[gtk::accessible::Property::Label("Copy hostname")],
+                            set_tooltip_text: Some("Copy Hostname"),
+                            update_property: &[gtk::accessible::Property::Label("Copy Hostname")],
                             connect_clicked => SettingsMsg::CopyHostname,
                         },
                     },
 
                     #[local_ref]
                     port_row -> adw::EntryRow {
-                        set_title: "Listening port",
+                        set_title: "Listening Port",
                         set_input_purpose: gtk::InputPurpose::Digits,
                         set_show_apply_button: true,
                         #[watch]
@@ -195,7 +214,7 @@ impl SimpleComponent for SettingsPage {
                     },
 
                     adw::ActionRow {
-                        set_title: "Certificate fingerprint",
+                        set_title: "Certificate Fingerprint",
                         set_use_markup: false,
                         set_subtitle_lines: 0,
                         set_subtitle_selectable: true,
@@ -207,15 +226,15 @@ impl SimpleComponent for SettingsPage {
                             set_valign: gtk::Align::Center,
                             set_icon_name: "edit-copy-symbolic",
                             add_css_class: "flat",
-                            set_tooltip_text: Some("Copy fingerprint"),
-                            update_property: &[gtk::accessible::Property::Label("Copy fingerprint")],
+                            set_tooltip_text: Some("Copy Fingerprint"),
+                            update_property: &[gtk::accessible::Property::Label("Copy Fingerprint")],
                             connect_clicked => SettingsMsg::CopyFingerprint,
                         },
                     },
                 },
 
                 adw::PreferencesGroup {
-                    set_title: "Authorized devices",
+                    set_title: "Authorized Devices",
                     #[watch]
                     set_visible: model.mode != OperationMode::Client,
                     #[wrap(Some)]
@@ -232,8 +251,10 @@ impl SimpleComponent for SettingsPage {
                 },
 
                 adw::PreferencesGroup {
+                    set_title: "Clipboard",
+
                     adw::SwitchRow {
-                        set_title: "Share clipboard text",
+                        set_title: "Share Clipboard Text",
                         #[watch]
                         set_subtitle: if model.clipboard_restart_required {
                             "Restart DeskUnion on both computers to apply"
@@ -267,10 +288,13 @@ impl SimpleComponent for SettingsPage {
             .launch(authorized_list.clone())
             .forward(sender.input_sender(), SettingsMsg::KeyRow);
         let port_row = adw::EntryRow::new();
+        let confirmed_port = Rc::new(Cell::new(DEFAULT_PORT));
         let model = SettingsPage {
+            root: root.clone(),
             mode: OperationMode::default(),
             hostname: init.hostname,
             port: DEFAULT_PORT,
+            confirmed_port: confirmed_port.clone(),
             port_error: None,
             port_row: port_row.clone(),
             fingerprint: String::new(),
@@ -280,11 +304,20 @@ impl SimpleComponent for SettingsPage {
         };
         let widgets = view_output!();
         model.reset_port_row();
+        // Reset any unapplied port edit or error state when Preferences closes.
+        model.root.connect_closed({
+            let sender = sender.clone();
+            move |_| sender.input(SettingsMsg::PortReset)
+        });
         let escape = gtk::EventControllerKey::new();
         escape.connect_key_pressed({
             let sender = sender.clone();
+            let port_row = model.port_row.clone();
             move |_, key, _, _| {
-                if key == gtk::gdk::Key::Escape {
+                if key == gtk::gdk::Key::Escape
+                    && (port_row.has_css_class("error")
+                        || port_row.text().trim() != confirmed_port.get().to_string())
+                {
                     sender.input(SettingsMsg::PortReset);
                     glib::Propagation::Stop
                 } else {
@@ -303,8 +336,8 @@ impl SimpleComponent for SettingsPage {
             SettingsMsg::ModeSelected(index) => {
                 let _ = sender.output(PageOutput::SetMode(operation_mode_at(index)));
             }
-            SettingsMsg::CopyHostname => Self::copy(&sender, &self.hostname),
-            SettingsMsg::CopyFingerprint => Self::copy(&sender, &self.fingerprint),
+            SettingsMsg::CopyHostname => self.copy(&self.hostname),
+            SettingsMsg::CopyFingerprint => self.copy(&self.fingerprint),
             SettingsMsg::PortEdited => self.port_error = None,
             SettingsMsg::PortReset => {
                 self.port_error = None;
@@ -316,8 +349,7 @@ impl SimpleComponent for SettingsPage {
                 }
                 None => {
                     self.port_error = Some(PORT_RANGE.to_string());
-                    // a toast is announced and seen without hovering the row
-                    let _ = sender.output(PageOutput::Toast(PORT_RANGE.to_string()));
+                    self.toast(PORT_RANGE);
                 }
             },
             SettingsMsg::Authorize => {

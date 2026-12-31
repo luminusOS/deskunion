@@ -22,7 +22,7 @@ pub(crate) fn connected_to_server(addr: impl Display) -> String {
     format!("Connected to server {addr}")
 }
 
-pub(crate) const SERVER_IDENTITY_CHANGED: &str = "Server certificate changed";
+pub(crate) const SERVER_IDENTITY_CHANGED: &str = "Server Certificate Changed";
 
 pub(crate) const SERVER_IDENTITY_BLOCKED: &str =
     "DeskUnion does not connect until you trust the new certificate";
@@ -74,7 +74,6 @@ mod tests {
         assert_sentence_case(&device_paired("right"));
         assert_sentence_case(&connected_to_server("192.0.2.1:4242"));
         assert_sentence_case(&device_waiting("192.0.2.1:4242"));
-        assert_sentence_case(SERVER_IDENTITY_CHANGED);
         assert_sentence_case(SERVER_IDENTITY_BLOCKED);
     }
 

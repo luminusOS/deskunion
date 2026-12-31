@@ -66,8 +66,8 @@ impl SimpleComponent for AddClientDialogModel {
     view! {
         #[name(root)]
         adw::AlertDialog {
-            set_heading: Some("Add a client"),
-            set_body: "Enter the fingerprint shown in the client's settings.",
+            set_heading: Some("Add a Client"),
+            set_body: "Enter the fingerprint shown in the client's preferences.",
             add_response: ("cancel", "_Cancel"),
             add_response: ("add", "_Add"),
             set_response_appearance: ("add", adw::ResponseAppearance::Suggested),
@@ -84,21 +84,21 @@ impl SimpleComponent for AddClientDialogModel {
                 adw::PreferencesGroup {
                     #[name(fingerprint)]
                     add = &adw::EntryRow {
-                        set_title: "Certificate fingerprint",
+                        set_title: "Certificate Fingerprint",
                         set_activates_default: true,
                         set_enable_undo: true,
                     },
 
                     #[name(name)]
                     add = &adw::EntryRow {
-                        set_title: "Name (optional)",
+                        set_title: "Name (Optional)",
                         set_activates_default: true,
                         set_enable_undo: true,
                     },
 
                     #[name(position)]
                     add = &adw::ComboRow {
-                        set_title: "Screen position",
+                        set_title: "Screen Position",
                         set_model: Some(&gtk::StringList::new(&["Left", "Right", "Top", "Bottom"])),
                         // matches the auto-pairing preference
                         set_selected: 1,

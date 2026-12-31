@@ -110,24 +110,23 @@ impl SimpleComponent for AudioPage {
     type Output = PageOutput;
 
     view! {
-        adw::ToolbarView {
-            add_top_bar = &adw::HeaderBar {},
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
 
-            add_top_bar = &adw::Banner {
+            adw::Banner {
                 set_title: "System audio needs macOS 14.6",
-                #[watch]
-                set_visible: !model.loopback_supported,
                 #[watch]
                 set_revealed: !model.loopback_supported,
             },
 
-            #[wrap(Some)]
-            set_content = &adw::PreferencesPage {
+            adw::PreferencesPage {
+                set_vexpand: true,
+
                 adw::PreferencesGroup {
                     set_title: "Receiving",
 
                     adw::SwitchRow {
-                        set_title: "Play audio from clients",
+                        set_title: "Play Audio From Clients",
                         #[watch]
                         #[block_signal(receive_handler)]
                         set_active: model.receive,
@@ -137,7 +136,7 @@ impl SimpleComponent for AudioPage {
                     },
 
                     adw::ComboRow {
-                        set_title: "Output device",
+                        set_title: "Output Device",
                         #[watch]
                         #[block_signal(playback_handler)]
                         set_model: Some(&audio_device_model(&model.playback_devices, model.playback_device.as_deref())),
@@ -154,7 +153,7 @@ impl SimpleComponent for AudioPage {
                     set_title: "Sending",
 
                     adw::SwitchRow {
-                        set_title: "Send this computer's audio",
+                        set_title: "Send This Computer's Audio",
                         #[watch]
                         #[block_signal(send_handler)]
                         set_active: model.send,
@@ -164,7 +163,7 @@ impl SimpleComponent for AudioPage {
                     },
 
                     adw::ComboRow {
-                        set_title: "Capture source",
+                        set_title: "Capture Source",
                         #[watch]
                         #[block_signal(capture_handler)]
                         set_model: Some(&audio_device_model(&model.capture_devices, model.capture_device.as_deref())),
@@ -190,7 +189,7 @@ impl SimpleComponent for AudioPage {
                     },
 
                     adw::SpinRow {
-                        set_title: "Jitter buffer",
+                        set_title: "Jitter Buffer",
                         set_subtitle: "Milliseconds",
                         set_adjustment: Some(&gtk::Adjustment::new(80.0, 20.0, 200.0, 10.0, 10.0, 0.0)),
                         #[watch]
@@ -203,7 +202,7 @@ impl SimpleComponent for AudioPage {
                 },
 
                 adw::PreferencesGroup {
-                    set_title: "Active streams",
+                    set_title: "Active Streams",
                     #[local_ref]
                     stream_list -> gtk::ListBox {
                         set_selection_mode: gtk::SelectionMode::None,

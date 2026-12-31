@@ -60,6 +60,8 @@ pub struct Session {
     pub server_configured: bool,
     /// the server this client is connected to
     pub server_connected: Option<SocketAddr>,
+    /// the user explicitly triggered Reconnect and a fresh dial is underway
+    pub reconnecting: bool,
     /// the service is waiting before dialing the server again
     pub server_retry: Option<ServerRetry>,
     pub clients: Vec<ClientSummary>,
@@ -76,6 +78,7 @@ impl Default for Session {
             wanted_running: false,
             server_configured: false,
             server_connected: None,
+            reconnecting: false,
             server_retry: None,
             clients: Vec::new(),
         }
@@ -83,11 +86,21 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Reflect an explicit Reconnect click immediately in the status UI.
+    pub fn mark_reconnecting(&mut self) {
+        if self.mode == OperationMode::Client && self.emulation_active && self.server_configured {
+            self.server_connected = None;
+            self.server_retry = None;
+            self.reconnecting = true;
+        }
+    }
+
     pub fn apply(&mut self, event: &FrontendEvent) {
         match event {
             FrontendEvent::OperationMode(mode) => {
                 if self.mode != *mode {
                     self.server_retry = None;
+                    self.reconnecting = false;
                 }
                 self.mode = *mode;
             }
@@ -110,22 +123,30 @@ impl Session {
                 } else {
                     self.server_connected = None;
                     self.server_retry = None;
+                    self.reconnecting = false;
                 }
             }
             FrontendEvent::ServerRetry {
                 retry_in_secs,
                 awaiting_authorization,
             } => {
-                self.server_retry = Some(ServerRetry {
-                    in_secs: *retry_in_secs,
-                    awaiting_authorization: *awaiting_authorization,
-                });
+                self.reconnecting = false;
+                if self.mode == OperationMode::Client && self.emulation_active {
+                    self.server_retry = Some(ServerRetry {
+                        in_secs: *retry_in_secs,
+                        awaiting_authorization: *awaiting_authorization,
+                    });
+                }
+            }
+            FrontendEvent::ServerFingerprintMismatch { .. } => {
+                self.reconnecting = false;
             }
             // in client mode this is the dial to the configured server; a
             // server lists the device for a position instead
             FrontendEvent::DeviceConnected { addr, .. } if self.mode != OperationMode::Server => {
                 self.server_connected = Some(*addr);
                 self.server_retry = None;
+                self.reconnecting = false;
             }
             FrontendEvent::IncomingDisconnected(addr) => {
                 if self.server_connected == Some(*addr) {
@@ -135,6 +156,7 @@ impl Session {
             FrontendEvent::ServerEndpoint { hostname, ips, .. } => {
                 self.server_configured = hostname.is_some() || !ips.is_empty();
                 self.server_retry = None;
+                self.reconnecting = false;
             }
             _ => {}
         }
@@ -197,6 +219,7 @@ impl Session {
             OperationMode::Client if self.server_connected.is_some() => {
                 "Client · connected".to_string()
             }
+            OperationMode::Client if self.reconnecting => "Client · reconnecting…".to_string(),
             OperationMode::Client if self.emulation_active && self.server_configured => {
                 match self.server_retry {
                     Some(retry) => format!("Client · {}", retry.short_text()),
@@ -299,5 +322,53 @@ mod tests {
         assert_eq!(session.status(), "Client · connected");
         session.apply(&FrontendEvent::IncomingDisconnected(addr));
         assert_eq!(session.server_connected, None);
+    }
+
+    #[test]
+    fn reconnecting_gives_immediate_status_feedback_until_settled() {
+        let mut session = client();
+        let addr: SocketAddr = "192.0.2.1:4242".parse().unwrap();
+
+        // Stopped or unconfigured client must not get stuck in "reconnecting…".
+        session.mark_reconnecting();
+        assert!(!session.reconnecting);
+        assert_eq!(session.status(), "Client · stopped");
+
+        session.apply(&FrontendEvent::EmulationStatus(Status::Enabled));
+        session.apply(&FrontendEvent::ServerEndpoint {
+            hostname: Some("desk".into()),
+            ips: Vec::new(),
+            port: DEFAULT_PORT,
+        });
+        session.apply(&FrontendEvent::DeviceConnected {
+            fingerprint: String::new(),
+            addr,
+        });
+        assert_eq!(session.status(), "Client · connected");
+
+        session.mark_reconnecting();
+        assert_eq!(session.status(), "Client · reconnecting…");
+
+        session.apply(&FrontendEvent::ServerFingerprintMismatch {
+            expected: "aa".into(),
+            got: "bb".into(),
+        });
+        assert!(!session.reconnecting);
+
+        session.mark_reconnecting();
+        session.apply(&FrontendEvent::DeviceConnected {
+            fingerprint: String::new(),
+            addr,
+        });
+        assert!(!session.reconnecting);
+        assert_eq!(session.status(), "Client · connected");
+
+        // ServerRetry is ignored when emulation is disabled.
+        session.apply(&FrontendEvent::EmulationStatus(Status::Disabled));
+        session.apply(&FrontendEvent::ServerRetry {
+            retry_in_secs: 5,
+            awaiting_authorization: false,
+        });
+        assert_eq!(session.server_retry, None);
     }
 }
