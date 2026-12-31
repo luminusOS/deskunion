@@ -96,18 +96,24 @@ transport and the coordination between capture, emulation and the frontends.
 - `capture.rs`: `CaptureTask` on the server side. Owns the input-capture
   session, the DTLS listener events, the barriers of each client and the state
   machine of the active client (`WaitingForAck` then `Sending`).
-- `listen.rs`: `DeskunionListener`, the DTLS listener. Accepts devices, runs the
-  liveness pinger and the read loop of each connection, decodes datagrams into
-  `ListenEvent`s.
-- `emulation.rs` and `connect.rs`: the client side. `DeskunionConnection` dials the
-  server, `server_loop` handles one established session, `connect_loop` retries.
+- `listen/`: `DeskunionListener`, the DTLS listener split into `mod.rs` (accept loop
+  and stale-fingerprint connection eviction), `liveness.rs` (ping/pong and RTT),
+  `audio_rx.rs` (per-peer `AudioRxState` with live settings reload and playback
+  stall detection), and `session.rs` (per-peer read loop).
+- `emulation.rs` and `connect/`: the client side. `DeskunionConnection` runs a
+  single sequential supervisor task (`connect/mod.rs`) coordinating dialing
+  (`connect/dial.rs`) and active sessions (`connect/session.rs`, including
+  supervised audio capture with backoff and live settings reload).
 - `retry.rs`: the reconnection schedule and the notice shown to the user.
 - `client.rs`: `ClientManager`, the shared list of configured clients and their
   state (position, `active`, `active_addr`, `alive`, `ping_ms`, fingerprint).
 - `config.rs`: `config.toml`, command line arguments, backend selection.
 - `crypto.rs`: certificate generation and fingerprints. `dns.rs`: asynchronous
-  resolution of client host names. `clipboard.rs`: text clipboard reassembly.
-  `audio.rs`: glue to `deskunion-audio`.
+  resolution of client host names. `clipboard.rs`: shared `ClipboardTransport`
+  (single-worker fragmentation, retry, and ACK) and text reassembly.
+  `audio.rs`: thin bridge to `deskunion-audio` (live `AudioSettings` updates are
+  published by `service.rs` over a `tokio::sync::watch` channel observed by
+  `connect/session.rs` and `listen/session.rs`).
 
 ### `crates/input-capture`
 
@@ -172,16 +178,21 @@ follows the device clock. Behind the `audio` cargo feature (on by default).
 
 ### `crates/deskunion-gtk`
 
-The Rust/Relm4 frontend, four pages: Connections, Audio, Logs and Settings.
+The Rust/Relm4 frontend with three top-level views (Connections, Audio, Logs)
+and a native `AdwPreferencesDialog` (`Ctrl+,`) for Settings:
 
-- `app/mod.rs`: the window. An `AdwNavigationSplitView` that collapses below
-  600sp, so on a phone the sidebar fills the window and pages open over it; the
-  dialogs and toasts the pages share; the tray.
+- `app/mod.rs`: the window. An `AdwToolbarView` with an `AdwViewStack` switched
+  by an `AdwViewSwitcher` in the header bar on wide windows and an
+  `AdwViewSwitcherBar` at the bottom below 600sp (via `AdwBreakpoint`, swapping
+  the header bar title widget to `AdwWindowTitle`); Start/Stop in the header
+  bar; primary menu (`Preferences`, `Keyboard Shortcuts`, `About DeskUnion`,
+  `Quit`); shared dialogs, toasts, and tray.
 - `app/session.rs`: `Session`, the sharing state every page reads (role, port,
-  capture and emulation, the user's Start/Stop intent, the server link, client
-  summaries) and the status line derived from it; pure and unit tested.
-- `app/pages/`: one Relm4 component per page (`connections`, `audio`, `logs`,
-  `settings`), each owning its widgets and the state only it shows.
+  capture and emulation, the user's Start/Stop intent, the server link and
+  immediate `reconnecting` feedback, client summaries) and the status line
+  derived from it; pure and unit tested.
+- `app/pages/`: one Relm4 component per view (`connections`, `audio`, `logs`)
+  plus `settings` (`AdwPreferencesDialog`), each owning its widgets and local state.
 - `screen_arrangement/`: the drag-and-drop canvas where screens are placed on the
   four edges.
 - `factories/`: list rows (clients, parked devices, incoming devices, audio
@@ -225,7 +236,7 @@ in the `[[clients]]` entry of `config.toml`. Only bound devices can be entered.
 
 The client checks the server the same way, by trust on first use: it accepts any
 certificate on the first connection and pins its fingerprint as
-`server_fingerprint` in `config.toml`. From then on `connect.rs::verify_server`
+`server_fingerprint` in `config.toml`. From then on `connect/dial.rs::verify_server`
 refuses a server with another certificate. The dial reports
 `ServerFingerprintMismatch` with both fingerprints, the frontend asks the user,
 and `TrustServerFingerprint` pins the new one. Saving another endpoint clears the
@@ -351,25 +362,26 @@ watchdog that closes the session when the server goes silent.
 
 ```mermaid
 flowchart TD
-    Start["set_server / reconnect_now / session dropped"] --> Resolve[resolve the host name<br/>merge with manual addresses]
-    Resolve --> Dial[dial all addresses in parallel]
-    Dial -->|connected| Session[server_loop<br/>backoff starts over]
-    Dial -->|failed| Same{target still<br/>the same?}
-    Same -->|no| Start
-    Same -->|yes| Delay[retry_delay by failures<br/>15 s if authorization is pending]
+    Start["SetTarget / ReconnectNow / session dropped"] --> Resolve[resolve host name + merge manual IPs]
+    Resolve --> Dial["dial_interruptible (parallel DTLS)"]
+    Dial -->|connected| Session["run_session<br/>(backoff reset)"]
+    Dial -->|interrupted by SetTarget / ReconnectNow| Start
+    Dial -->|failed| Delay[retry_delay by failures<br/>15 s if authorization is pending]
     Delay --> Notice["ConnectionEvent::Retrying<br/>then FrontendEvent::ServerRetry"]
-    Notice --> Wait["wait, or wake on<br/>reconnect_now / new target"]
-    Wait --> Resolve
+    Notice --> Wait["wait_interruptible<br/>(wakes on SetTarget / ReconnectNow)"]
+    Wait --> Start
 ```
 
 The schedule follows Deskflow's `ClientApp::retryTime`: 1 second for the first 300
 consecutive failures, then 5, 10, 30, 60 and 120 seconds, and 5 minutes from the
 430th. The host name is resolved before every attempt, so a network that comes up
-late or a server that moves is picked up without restarting. A wake-up only
-reaches a loop that is already waiting, so after a failed dial the loop checks
-that its target is still current before announcing or sleeping. Waiting for the
-server to authorize this computer uses a flat 15 seconds without backing off,
-because older peers reopen their dialog on every rejected handshake.
+late or a server that moves is picked up without restarting. A single sequential
+supervisor task (`connect/mod.rs::run_supervisor`) owns dialing, backoff waits,
+and active sessions, so `ReconnectNow` or a target change interrupts an in-flight
+dial, a backoff wait, or an active session immediately and starts a fresh attempt
+without losing wake-ups or racing on reconnection state. Waiting for the server to
+authorize this computer uses a flat 15 seconds without backing off, because older
+peers reopen their dialog on every rejected handshake.
 
 ## Frontend State
 
