@@ -21,7 +21,9 @@ mod connect_async;
 mod listen;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect};
-pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
+pub use connect_async::{
+    AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async, finish,
+};
 pub use listen::AsyncFrontendListener;
 
 #[derive(Debug, Error)]
@@ -321,6 +323,9 @@ pub enum FrontendEvent {
         enabled: bool,
         restart_required: bool,
     },
+    /// reply to [`FrontendRequest::Flush`] confirming all prior requests on
+    /// this IPC stream have been processed
+    Flushed(u64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +417,9 @@ pub enum FrontendRequest {
     EnumerateAudioDevices,
     /// persist opt-in for plain-text clipboard sharing
     SetClipboardEnabled(bool),
+    /// round-trip synchronization barrier carrying a caller-chosen token;
+    /// answered with [`FrontendEvent::Flushed`] after all prior requests
+    Flush(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -740,5 +748,18 @@ mod tests {
             normalize_fingerprint(non_ascii),
             Err(FingerprintError::InvalidHex)
         );
+    }
+
+    #[test]
+    fn flush_barrier_round_trips() {
+        let req = FrontendRequest::Flush(42);
+        let req_json = serde_json::to_string(&req).unwrap();
+        let decoded_req: FrontendRequest = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(decoded_req, req);
+
+        let ev = FrontendEvent::Flushed(42);
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        let decoded_ev: FrontendEvent = serde_json::from_str(&ev_json).unwrap();
+        assert!(matches!(decoded_ev, FrontendEvent::Flushed(42)));
     }
 }

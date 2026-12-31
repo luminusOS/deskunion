@@ -13,7 +13,11 @@ use tokio_stream::wrappers::LinesStream;
 use tokio::net::UnixStream;
 
 #[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct AsyncFrontendEventReader {
     #[cfg(unix)]
@@ -66,17 +70,81 @@ pub async fn connect_async(
     } else {
         wait_for_service().await?
     };
-    #[cfg(unix)]
-    let (rx, tx): (ReadHalf<UnixStream>, WriteHalf<UnixStream>) = tokio::io::split(stream);
-    #[cfg(windows)]
-    let (rx, tx): (ReadHalf<NamedPipeClient>, WriteHalf<NamedPipeClient>) =
-        tokio::io::split(stream);
+    Ok(split(stream))
+}
+
+pub(crate) fn split(
+    #[cfg(unix)] stream: UnixStream,
+    #[cfg(windows)] stream: NamedPipeClient,
+) -> (AsyncFrontendEventReader, AsyncFrontendRequestWriter) {
+    let (rx, tx) = tokio::io::split(stream);
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let lines_stream = LinesStream::new(lines);
     let reader = AsyncFrontendEventReader { lines_stream };
     let writer = AsyncFrontendRequestWriter { tx };
-    Ok((reader, writer))
+    (reader, writer)
+}
+
+/// Closes the connection after the service has processed all sent requests.
+///
+/// On Unix, half-closing the write side (`shutdown`) triggers EOF on the
+/// daemon's read loop, which drops its write half once every queued request has
+/// been read. On Windows, named pipes have no half-close (`poll_shutdown` only
+/// flushes), so we send a unique `Flush(token)` barrier and drain events until
+/// the matching `Flushed(token)` arrives, proving the daemon has processed
+/// every preceding FIFO request before closing the pipe.
+pub async fn finish(
+    mut reader: AsyncFrontendEventReader,
+    mut writer: AsyncFrontendRequestWriter,
+) -> Result<(), ConnectionError> {
+    #[cfg(unix)]
+    {
+        writer.tx.shutdown().await?;
+        let closed = async {
+            while let Some(line) = reader.lines_stream.next().await {
+                line?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            r = closed => r,
+            _ = tokio::time::sleep(FINISH_TIMEOUT) => Err(ConnectionError::Timeout),
+        }
+    }
+    #[cfg(windows)]
+    {
+        static NEXT_FLUSH_TOKEN: AtomicU64 = AtomicU64::new(1);
+        let token = ((std::process::id() as u64) << 32)
+            | (NEXT_FLUSH_TOKEN.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff);
+        let barrier = async {
+            writer
+                .request(FrontendRequest::Flush(token))
+                .await
+                .map_err(|e| match e {
+                    IpcError::Io(io) => ConnectionError::Io(io),
+                    other => ConnectionError::Io(std::io::Error::other(other.to_string())),
+                })?;
+            writer.tx.flush().await?;
+            while let Some(event) = reader.next().await {
+                match event {
+                    Ok(FrontendEvent::Flushed(t)) if t == token => return Ok(()),
+                    Ok(_) => continue,
+                    Err(IpcError::Io(io)) => return Err(ConnectionError::Io(io)),
+                    Err(other) => {
+                        return Err(ConnectionError::Io(std::io::Error::other(
+                            other.to_string(),
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        };
+        tokio::select! {
+            r = barrier => r,
+            _ = tokio::time::sleep(FINISH_TIMEOUT) => Err(ConnectionError::Timeout),
+        }
+    }
 }
 
 /// wait for the deskunion socket to come online

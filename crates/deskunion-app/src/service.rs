@@ -350,6 +350,9 @@ impl Service {
                 self.save_config();
                 self.notify_clipboard_status();
             }
+            FrontendRequest::Flush(token) => {
+                self.notify_frontend(FrontendEvent::Flushed(token));
+            }
         }
     }
 

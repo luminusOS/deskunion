@@ -193,6 +193,7 @@ impl LogState {
                 LogCategory::Connections,
                 format!("clipboard sharing: enabled={enabled} restart_required={restart_required}"),
             ),
+            FrontendEvent::Flushed(_) => return None,
         };
         Some(described)
     }

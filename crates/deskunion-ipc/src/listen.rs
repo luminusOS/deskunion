@@ -1,4 +1,7 @@
-use futures::{Stream, StreamExt, stream::SelectAll};
+use futures::{
+    Stream, StreamExt, future,
+    stream::{self, BoxStream, SelectAll},
+};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::{
@@ -7,7 +10,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, WriteHalf};
 use tokio_stream::wrappers::LinesStream;
 
 #[cfg(unix)]
@@ -37,6 +40,8 @@ async fn accept_pipe(
 type PipeAccept =
     Pin<Box<dyn std::future::Future<Output = std::io::Result<(NamedPipeServer, NamedPipeServer)>>>>;
 
+type ConnectionId = u64;
+
 pub struct AsyncFrontendListener {
     #[cfg(windows)]
     accept: PipeAccept,
@@ -44,14 +49,13 @@ pub struct AsyncFrontendListener {
     listener: UnixListener,
     #[cfg(unix)]
     socket_path: PathBuf,
+    /// Lines received per connection; `None` once closed or failed.
+    line_streams: SelectAll<BoxStream<'static, (ConnectionId, Option<String>)>>,
     #[cfg(unix)]
-    line_streams: SelectAll<LinesStream<BufReader<ReadHalf<UnixStream>>>>,
+    tx_streams: Vec<(ConnectionId, WriteHalf<UnixStream>)>,
     #[cfg(windows)]
-    line_streams: SelectAll<LinesStream<BufReader<ReadHalf<NamedPipeServer>>>>,
-    #[cfg(unix)]
-    tx_streams: Vec<WriteHalf<UnixStream>>,
-    #[cfg(windows)]
-    tx_streams: Vec<WriteHalf<NamedPipeServer>>,
+    tx_streams: Vec<(ConnectionId, WriteHalf<NamedPipeServer>)>,
+    next_id: ConnectionId,
 }
 
 impl AsyncFrontendListener {
@@ -114,6 +118,7 @@ impl AsyncFrontendListener {
             socket_path,
             line_streams: SelectAll::new(),
             tx_streams: vec![],
+            next_id: 0,
         };
 
         Ok(adapter)
@@ -126,9 +131,8 @@ impl AsyncFrontendListener {
 
         let mut keep = vec![];
         // TODO do simultaneously
-        for tx in self.tx_streams.iter_mut() {
-            // write len + payload
-            if tx.write(json.as_bytes()).await.is_err() {
+        for (_, tx) in self.tx_streams.iter_mut() {
+            if tx.write_all(json.as_bytes()).await.is_err() {
                 keep.push(false);
                 continue;
             }
@@ -152,19 +156,30 @@ impl Drop for AsyncFrontendListener {
 impl Stream for AsyncFrontendListener {
     type Item = Result<FrontendRequest, IpcError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok(l))) = self.line_streams.poll_next_unpin(cx) {
-            let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
-            return Poll::Ready(Some(request));
+        // Poll until pending or empty so a failed/closed connection does not
+        // prevent other frontends from waking the stream.
+        while let Poll::Ready(Some((id, line))) = self.line_streams.poll_next_unpin(cx) {
+            match line {
+                Some(l) => {
+                    let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
+                    return Poll::Ready(Some(request));
+                }
+                None => self.tx_streams.retain(|(tx_id, _)| *tx_id != id),
+            }
         }
         let mut sync = false;
         #[cfg(unix)]
         while let Poll::Ready(Ok((stream, _))) = self.listener.poll_accept(cx) {
             let (rx, tx) = tokio::io::split(stream);
-            let buf_reader = BufReader::new(rx);
-            let lines = buf_reader.lines();
-            let lines = LinesStream::new(lines);
-            self.line_streams.push(lines);
-            self.tx_streams.push(tx);
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            let lines = LinesStream::new(BufReader::new(rx).lines())
+                .map(Result::ok)
+                .take_while(|line| future::ready(line.is_some()))
+                .chain(stream::once(future::ready(None)))
+                .map(move |line| (id, line));
+            self.line_streams.push(lines.boxed());
+            self.tx_streams.push((id, tx));
             sync = true;
         }
         #[cfg(windows)]
@@ -182,11 +197,15 @@ impl Stream for AsyncFrontendListener {
             };
             self.accept = Box::pin(accept_pipe(next));
             let (rx, tx) = tokio::io::split(stream);
-            let buf_reader = BufReader::new(rx);
-            let lines = buf_reader.lines();
-            let lines = LinesStream::new(lines);
-            self.line_streams.push(lines);
-            self.tx_streams.push(tx);
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            let lines = LinesStream::new(BufReader::new(rx).lines())
+                .map(Result::ok)
+                .take_while(|line| future::ready(line.is_some()))
+                .chain(stream::once(future::ready(None)))
+                .map(move |line| (id, line));
+            self.line_streams.push(lines.boxed());
+            self.tx_streams.push((id, tx));
             sync = true;
         }
         if sync {

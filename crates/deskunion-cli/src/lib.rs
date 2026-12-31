@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use deskunion_ipc::{
     ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, IpcError, Position,
-    connect_async,
+    connect_async, finish,
 };
 
 #[derive(Debug, Error)]
@@ -166,5 +166,6 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
         }
         CliSubcommand::SaveConfig => tx.request(FrontendRequest::SaveConfiguration).await?,
     }
+    finish(rx, tx).await?;
     Ok(())
 }
